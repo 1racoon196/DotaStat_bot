@@ -294,8 +294,13 @@ async def handle_steam_callback(request: web.Request) -> web.Response:
     claimed_id = params.get("openid.claimed_id", "")
     identity = params.get("openid.identity", "")
     expected_return_to = f"{AUTH_BASE_URL}/steam_callback?state={state}"
-    if (params.get("openid.op_endpoint") != STEAM_OPENID_URL
+    signed_fields = set(params.get("openid.signed", "").split(","))
+    required_signed_fields = {"op_endpoint", "claimed_id", "identity", "return_to", "response_nonce", "assoc_handle"}
+    if (not required_signed_fields.issubset(signed_fields)
+            or params.get("openid.op_endpoint") != STEAM_OPENID_URL
             or params.get("openid.return_to") != expected_return_to
+            or not params.get("openid.response_nonce")
+            or not params.get("openid.assoc_handle")
             or claimed_id != identity):
         return web.Response(text="Ответ Steam не прошёл проверку.", status=400)
 
