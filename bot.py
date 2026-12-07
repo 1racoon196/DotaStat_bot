@@ -2,6 +2,9 @@ import asyncio
 import logging
 import os
 import re
+import secrets
+import time
+from urllib.parse import urlencode, urlsplit
 from typing import Any, Dict, List, Optional
 
 import aiohttp
@@ -24,6 +27,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://1racoon196" + ".github" + ".io/DotaStat")
 OPENDOTA_API = "https://api." + "opendota" + ".com/api"
 PORT = int(os.getenv("PORT", "8080"))
+AUTH_BASE_URL = os.getenv("AUTH_BASE_URL", "https://dotastat-bot.onrender.com").rstrip("/")
+STEAM_OPENID_URL = "https://steamcommunity.com/openid/login"
+STEAM_PENDING: Dict[str, float] = {}
+STEAM_CODES: Dict[str, Dict[str, Any]] = {}
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
@@ -248,30 +255,117 @@ async def handle_health(request: web.Request) -> web.Response:
     return web.Response(text="DotaStat bot & Steam Auth running")
 
 
+def _clean_expired_auth_data() -> None:
+    now = time.time()
+    for store in (STEAM_PENDING, STEAM_CODES):
+        for key, value in list(store.items()):
+            expires = value if isinstance(value, (int, float)) else value.get("expires", 0)
+            if expires < now:
+                store.pop(key, None)
+
+
 async def handle_steam_login(request: web.Request) -> web.Response:
-    host_url = f"https://{request.host}"
-    return_to = f"{host_url}/steam_callback"
-    steam_openid = (
-        "https://steamcommunity" + ".com/openid/login"
-        "?openid.ns=http://openid.net"
-        "&openid.mode=checkid_setup"
-        f"&openid.return_to={return_to}"
-        f"&openid.realm={host_url}"
-        "&openid.identity=http://openid.net"
-        "&openid.claimed_id=http://openid.net"
-    )
-    raise web.HTTPFound(location=steam_openid)
+    _clean_expired_auth_data()
+    nonce = secrets.token_urlsafe(32)
+    STEAM_PENDING[nonce] = time.time() + 600
+    return_to = f"{AUTH_BASE_URL}/steam_callback?state={nonce}"
+    params = {
+        "openid.ns": "http://specs.openid.net/auth/2.0",
+        "openid.mode": "checkid_setup",
+        "openid.return_to": return_to,
+        "openid.realm": AUTH_BASE_URL + "/",
+        "openid.identity": "http://specs.openid.net/auth/2.0/identifier_select",
+        "openid.claimed_id": "http://specs.openid.net/auth/2.0/identifier_select",
+    }
+    response = web.HTTPFound(location=STEAM_OPENID_URL + "?" + urlencode(params))
+    response.set_cookie("steam_login_state", nonce, max_age=600, httponly=True, secure=True, samesite="Lax", path="/steam_callback")
+    return response
 
 
 async def handle_steam_callback(request: web.Request) -> web.Response:
-    claimed_id = request.query.get("openid.claimed_id", "")
-    match = re.search(r"/id/(\d+)$", claimed_id)
+    _clean_expired_auth_data()
+    state = request.query.get("state", "")
+    expires = STEAM_PENDING.pop(state, None)
+    if (not state or not expires or expires < time.time()
+            or request.cookies.get("steam_login_state") != state):
+        return web.Response(text="Сессия входа истекла. Начните вход заново.", status=400)
+
+    params = dict(request.query)
+    claimed_id = params.get("openid.claimed_id", "")
+    identity = params.get("openid.identity", "")
+    expected_return_to = f"{AUTH_BASE_URL}/steam_callback?state={state}"
+    signed_fields = set(params.get("openid.signed", "").split(","))
+    required_signed_fields = {"op_endpoint", "claimed_id", "identity", "return_to", "response_nonce", "assoc_handle"}
+    if (not required_signed_fields.issubset(signed_fields)
+            or params.get("openid.op_endpoint") != STEAM_OPENID_URL
+            or params.get("openid.return_to") != expected_return_to
+            or not params.get("openid.response_nonce")
+            or not params.get("openid.assoc_handle")
+            or claimed_id != identity):
+        return web.Response(text="Ответ Steam не прошёл проверку.", status=400)
+
+    match = re.fullmatch(r"https://steamcommunity\.com/openid/id/(\d+)", claimed_id)
     if not match:
-        return web.Response(text="Ошибка авторизации Steam. Попробуйте снова.", status=400)
+        return web.Response(text="Steam не вернул корректный идентификатор.", status=400)
+
+    verify_params = {key: value for key, value in params.items() if key != "state"}
+    verify_params["openid.mode"] = "check_authentication"
+    timeout = aiohttp.ClientTimeout(total=12)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(STEAM_OPENID_URL, data=verify_params) as response:
+                verification = await response.text()
+                if response.status != 200 or not re.search(r"^is_valid:true\s*$", verification, re.M):
+                    return web.Response(text="Steam не подтвердил подлинность входа.", status=401)
+    except aiohttp.ClientError:
+        logging.exception("Steam OpenID verification request failed")
+        return web.Response(text="Не удалось проверить ответ Steam. Попробуйте позже.", status=502)
 
     steam_id_64 = int(match.group(1))
     account_id_32 = steam_id_64 - 76561197960265728
-    raise web.HTTPFound(location=f"{WEBAPP_URL}/?acc={account_id_32}")
+    if account_id_32 <= 0 or account_id_32 > 0xFFFFFFFF:
+        return web.Response(text="SteamID вне допустимого диапазона.", status=400)
+
+    code = secrets.token_urlsafe(32)
+    STEAM_CODES[code] = {"account_id": account_id_32, "expires": time.time() + 120}
+    response = web.HTTPFound(location=f"{WEBAPP_URL}/#steam_code={code}")
+    response.del_cookie("steam_login_state", path="/steam_callback")
+    return response
+
+
+async def handle_steam_exchange(request: web.Request) -> web.Response:
+    allowed_origin = urlsplit(WEBAPP_URL).scheme + "://" + urlsplit(WEBAPP_URL).netloc
+    origin = request.headers.get("Origin", "")
+    headers = {"Vary": "Origin", "Cache-Control": "no-store"}
+    if origin != allowed_origin:
+        return web.json_response({"error": "origin_not_allowed"}, status=403, headers=headers)
+    try:
+        body = await request.json()
+    except (ValueError, TypeError):
+        return web.json_response({"error": "invalid_request"}, status=400, headers=headers)
+    code = body.get("code", "") if isinstance(body, dict) else ""
+    if not isinstance(code, str) or not code or len(code) > 128:
+        return web.json_response({"error": "invalid_code"}, status=400, headers=headers)
+    _clean_expired_auth_data()
+    record = STEAM_CODES.pop(code, None)  # одноразовый код: повторный обмен невозможен
+    if not record or record["expires"] < time.time():
+        return web.json_response({"error": "code_expired"}, status=401, headers=headers)
+    headers["Access-Control-Allow-Origin"] = allowed_origin
+    return web.json_response({"account_id": record["account_id"]}, headers=headers)
+
+
+async def handle_steam_exchange_options(request: web.Request) -> web.Response:
+    allowed_origin = urlsplit(WEBAPP_URL).scheme + "://" + urlsplit(WEBAPP_URL).netloc
+    origin = request.headers.get("Origin", "")
+    if origin != allowed_origin:
+        return web.Response(status=403)
+    return web.Response(status=204, headers={
+        "Access-Control-Allow-Origin": allowed_origin,
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Max-Age": "600",
+        "Vary": "Origin",
+    })
 
 
 async def start_web_server():
@@ -279,6 +373,8 @@ async def start_web_server():
     app.router.add_get("/", handle_health)
     app.router.add_get("/steam_login", handle_steam_login)
     app.router.add_get("/steam_callback", handle_steam_callback)
+    app.router.add_post("/steam_exchange", handle_steam_exchange)
+    app.router.add_route("OPTIONS", "/steam_exchange", handle_steam_exchange_options)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
