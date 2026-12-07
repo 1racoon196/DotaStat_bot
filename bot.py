@@ -1,170 +1,300 @@
-<!DOCTYPE html>
-<html lang="ru">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>DotaStat Mini App</title>
-  <script src="https://telegram.org"></script>
-  <style>
-    :root { --bg: #0d1117; --card: #161b22; --accent: #ff4c29; --win: #2ea043; --lose: #da3633; --text: #f0f6fc; --muted: #8b949e; --border: #30363d; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 14px; }
-    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
-    .logo { font-size: 21px; font-weight: 800; letter-spacing: 0.4px; }
-    .logo span { color: var(--accent); }
-    .search-box { display: flex; gap: 8px; margin-bottom: 14px; }
-    input { flex: 1; background: var(--card); border: 1px solid var(--border); color: #fff; padding: 11px 12px; border-radius: 10px; font-size: 14px; outline: none; }
-    button { background: var(--accent); border: none; color: #fff; font-weight: 700; padding: 11px 16px; border-radius: 10px; cursor: pointer; font-size: 14px; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
-    .tab { flex: 1; background: var(--card); border: 1px solid var(--border); text-align: center; padding: 9px; border-radius: 9px; font-size: 13px; color: var(--muted); cursor: pointer; }
-    .tab.active { background: #21262d; color: #fff; border-color: #58a6ff; font-weight: 600; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 10px; border-left: 4px solid #30363d; }
-    .card.win { border-left-color: var(--win); }
-    .card.lose { border-left-color: var(--lose); }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
-    .hero-info { display: flex; align-items: center; gap: 10px; }
-    .hero-img { width: 46px; height: 26px; border-radius: 5px; object-fit: cover; background: #21262d; }
-    .hero { font-weight: 700; font-size: 15px; }
-    .badge { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px; white-space: nowrap; }
-    .badge.win { background: rgba(46, 160, 67, 0.18); color: #3fb950; }
-    .badge.lose { background: rgba(218, 54, 51, 0.18); color: #f85149; }
-    .stats { font-size: 13px; color: var(--muted); margin-top: 8px; }
-    .stats b { color: var(--text); }
-    .mistake { background: rgba(255, 76, 41, 0.12); border: 1px solid rgba(255, 76, 41, 0.35); padding: 8px 10px; border-radius: 8px; font-size: 12px; margin-top: 8px; color: #ffcabd; }
-    .loader { text-align: center; color: var(--muted); padding: 28px 12px; font-size: 14px; }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div class="logo">Dota<span>Stat</span></div>
-    <div style="font-size:12px;color:var(--muted)">OpenDota Live</div>
-  </div>
-  <div class="search-box">
-    <input id="accInput" type="number" placeholder="Ваш Account ID (например, 1288113030)" />
-    <button onclick="loadMatches()">Найти</button>
-  </div>
-  <div class="tabs">
-    <div class="tab active" id="tabMatches" onclick="switchTab('matches')">Последние матчи</div>
-    <div class="tab" id="tabMeta" onclick="switchTab('meta')">Мета патча</div>
-  </div>
-  <div id="content"><div class="loader">Введите ваш Account ID из Dota 2 выше</div></div>
+import asyncio
+import logging
+import os
+import re
+from typing import Any, Dict, List, Optional
 
-  <script>
-    const tg = window.Telegram?.WebApp;
-    if (tg) { tg.ready(); tg.expand(); }
+import aiohttp
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    WebAppInfo,
+)
 
-    const API_BASE = 'https://' + 'https://opendota.com
-    const IMG_BASE = 'https://' + 'https://steamstatic.com';
-    let heroesCache = null;
+# ================= НАСТРОЙКИ =================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://1racoon196" + ".github" + ".io/DotaStat")
+OPENDOTA_API = "https://api." + "opendota" + ".com/api"
+PORT = int(os.getenv("PORT", "8080"))
 
-    async function getHeroes() {
-      if (heroesCache) return heroesCache;
-      const res = await fetch(`${API_BASE}/heroStats`);
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const list = await res.json();
-      heroesCache = {};
-      list.forEach(h => { heroesCache[h.id] = h; });
-      return heroesCache;
-    }
+logging.basicConfig(level=logging.INFO)
+router = Router()
 
-    function fmtTime(sec) {
-      const m = Math.floor(sec / 60);
-      const s = sec % 60;
-      return `${m}:${s < 10 ? '0' : ''}${s}`;
-    }
+USER_ACCOUNTS: Dict[int, int] = {}
+HEROES_CACHE: Dict[int, Dict[str, Any]] = {}
 
-    const params = new URLSearchParams(window.location.search);
-    const initialAcc = params.get('acc') || localStorage.getItem('dotastat_acc');
-    if (initialAcc) {
-      document.getElementById('accInput').value = initialAcc;
-      loadMatches();
-    }
 
-    function switchTab(tab) {
-      document.getElementById('tabMatches').classList.toggle('active', tab === 'matches');
-      document.getElementById('tabMeta').classList.toggle('active', tab === 'meta');
-      if (tab === 'matches') loadMatches();
-      else loadMeta();
-    }
+class UserStates(StatesGroup):
+    waiting_account_id = State()
+    waiting_hero_name = State()
 
-    async function loadMatches() {
-      const acc = document.getElementById('accInput').value.trim();
-      const box = document.getElementById('content');
-      if (!acc) { box.innerHTML = '<div class="loader">Укажите числовой Account ID</div>'; return; }
-      localStorage.setItem('dotastat_acc', acc);
-      box.innerHTML = '<div class="loader">Загружаем матчи из OpenDota...</div>';
-      try {
-        const [heroes, res] = await Promise.all([
-          getHeroes(),
-          fetch(`${API_BASE}/players/${acc}/recentMatches`)
-        ]);
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const matches = await res.json();
-        if (!Array.isArray(matches) || !matches.length) {
-          box.innerHTML = '<div class="loader">Матчи не найдены. Проверьте ID и включённую в Dota 2 галочку «Общедоступная история матчей».</div>';
-          return;
-        }
-        box.innerHTML = matches.slice(0, 12).map(m => {
-          const h = heroes[m.hero_id] || {};
-          const name = h.localized_name || 'Герой';
-          const shortName = (h.name || '').replace('npc_dota_hero_', '');
-          const imgUrl = shortName ? `${IMG_BASE}${shortName}.png` : '';
-          const won = (m.player_slot < 128) === m.radiant_win;
-          const durMin = Math.max(m.duration / 60, 1);
-          let tip = '';
-          if (m.deaths / durMin >= 0.28) tip = `Частые смерти (${m.deaths} за ${Math.floor(durMin)} мин) — проверь позиционку и вижен.`;
-          else if (m.last_hits / durMin < 4.5 && durMin >= 20) tip = `Низкий темп фарма (${m.last_hits} CS) — теряется золото между пачками крипов.`;
 
-          return `
-            <div class="card ${won ? 'win' : 'lose'}">
-              <div class="row">
-                <div class="hero-info">
-                  ${imgUrl ? `<img class="hero-img" src="${imgUrl}" alt="">` : ''}
-                  <div class="hero">${name}</div>
-                </div>
-                <div class="badge ${won ? 'win' : 'lose'}">${won ? 'Победа' : 'Поражение'} • ${fmtTime(m.duration)}</div>
-              </div>
-              <div class="stats">K/D/A: <b>${m.kills}/${m.deaths}/${m.assists}</b> • CS: <b>${m.last_hits}</b> • GPM: <b>${m.gold_per_min}</b></div>
-              ${tip ? `<div class="mistake">⚠️ ${tip}</div>` : ''}
-            </div>
-          `;
-        }).join('');
-      } catch (e) {
-        box.innerHTML = `<div class="loader">Ошибка OpenDota (${e.message}). Попробуйте через 10 секунд.</div>`;
-      }
-    }
+# ================= РАБОТА С OPENDOTA API =================
+async def fetch_json(session: aiohttp.ClientSession, url: str) -> Optional[Any]:
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+            if resp.status == 200:
+                return await resp.json()
+    except Exception as e:
+        logging.error(f"OpenDota error: {e}")
+    return None
 
-    async function loadMeta() {
-      const box = document.getElementById('content');
-      box.innerHTML = '<div class="loader">Загружаем актуальный тир-лист...</div>';
-      try {
-        const heroes = await getHeroes();
-        const ranked = Object.values(heroes)
-          .map(h => {
-            const picks = (h['7_pick'] || 0) + (h['8_pick'] || 0);
-            const wins = (h['7_win'] || 0) + (h['8_win'] || 0);
-            return { name: h.localized_name, raw: (h.name || '').replace('npc_dota_hero_', ''), picks, wr: picks >= 50 ? (wins / picks) * 100 : 0 };
-          })
-          .filter(x => x.picks >= 50)
-          .sort((a, b) => b.wr - a.wr)
-          .slice(0, 15);
 
-        box.innerHTML = ranked.map((h, i) => `
-          <div class="card">
-            <div class="row">
-              <div class="hero-info">
-                <img class="hero-img" src="${IMG_BASE}${h.raw}.png" alt="">
-                <div class="hero">#${i + 1} ${h.name}</div>
-              </div>
-              <div class="badge win">${h.wr.toFixed(1)}% WR</div>
-            </div>
-            <div class="stats">Матчей на высоких рангах: <b>${h.picks}</b></div>
-          </div>
-        `).join('');
-      } catch (e) {
-        box.innerHTML = `<div class="loader">Ошибка загрузки меты (${e.message})</div>`;
-      }
-    }
-  </script>
-</body>
-</html>
+async def get_heroes_map(session: aiohttp.ClientSession) -> Dict[int, Dict[str, Any]]:
+    global HEROES_CACHE
+    if HEROES_CACHE:
+        return HEROES_CACHE
+    data = await fetch_json(session, f"{OPENDOTA_API}/heroStats")
+    if isinstance(data, list):
+        HEROES_CACHE = {h["id"]: h for h in data}
+    return HEROES_CACHE
+
+
+def format_duration(seconds: int) -> str:
+    mins, secs = divmod(seconds, 60)
+    return f"{mins}:{secs:02d}"
+
+
+def analyze_match_mistakes(match: Dict[str, Any], hero_name: str) -> List[str]:
+    tips = []
+    duration_min = max(match.get("duration", 0) / 60, 1)
+    deaths = match.get("deaths", 0)
+    last_hits = match.get("last_hits", 0)
+    gpm = match.get("gold_per_min", 0)
+
+    if deaths / duration_min >= 0.28:
+        tips.append(f"• <b>Частые смерти ({deaths} за {int(duration_min)} мин):</b> проверь вижен и позиционку.")
+    if last_hits / duration_min < 4.5 and duration_min >= 20:
+        tips.append(f"• <b>Низкий темп фарма ({last_hits} CS):</b> стакай лес между пачками крипов.")
+    if gpm < 380 and duration_min >= 25:
+        tips.append(f"• <b>Мало золота ({gpm} GPM):</b> не пропускай свободные линии.")
+    if not tips:
+        tips.append(f"• На <b>{hero_name}</b> критичных просадок по цифрам нет — хорошая игра!")
+    return tips
+
+
+# ================= КЛАВИАТУРЫ =================
+def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
+    acc_id = USER_ACCOUNTS.get(user_id)
+    app_link = f"{WEBAPP_URL}/?acc={acc_id}" if acc_id else WEBAPP_URL
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📱 Открыть DotaStat Mini App", web_app=WebAppInfo(url=app_link))],
+        [
+            InlineKeyboardButton(text="📊 Мои матчи", callback_data="my_matches"),
+            InlineKeyboardButton(text="🔥 Мета патча", callback_data="meta_heroes"),
+        ],
+        [
+            InlineKeyboardButton(text="🛡 Контрпики", callback_data="counter_pick"),
+            InlineKeyboardButton(text="🔗 Привязать ID", callback_data="bind_acc"),
+        ],
+    ])
+# ================= ОБРАБОТЧИКИ TELEGRAM-БОТА =================
+@router.message(CommandStart())
+async def cmd_start(message: Message):
+    await message.answer(
+        "👋 <b>Добро пожаловать в DotaStat!</b>\n\n"
+        "Жми кнопку ниже, чтобы открыть <b>Mini App</b>, войти через Steam и смотреть разбор своих игр:",
+        reply_markup=main_menu_kb(message.from_user.id),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "bind_acc")
+async def cb_bind_acc(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(UserStates.waiting_account_id)
+    await callback.message.answer(
+        "✍️ Отправь свой числовой <b>Account ID</b> из Dota 2 (например: <code>1288113030</code>):",
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(UserStates.waiting_account_id)
+async def process_account_id(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if not text.isdigit():
+        await message.answer("❌ Нужны только цифры. Попробуй ещё раз:")
+        return
+    acc_id = int(text)
+    USER_ACCOUNTS[message.from_user.id] = acc_id
+    await state.clear()
+    await message.answer(
+        f"✅ Профиль <code>{acc_id}</code> привязан! Открывай Mini App:",
+        reply_markup=main_menu_kb(message.from_user.id),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "my_matches")
+async def cb_my_matches(callback: CallbackQuery):
+    acc_id = USER_ACCOUNTS.get(callback.from_user.id)
+    if not acc_id:
+        await callback.answer("Сначала привяжи аккаунт или зайди в Mini App!", show_alert=True)
+        return
+    await callback.answer("Загружаем матчи...")
+    async with aiohttp.ClientSession() as session:
+        heroes = await get_heroes_map(session)
+        matches = await fetch_json(session, f"{OPENDOTA_API}/players/{acc_id}/recentMatches")
+
+    if not matches or not isinstance(matches, list):
+        await callback.message.answer("⚠️ Матчи не найдены. Проверь, открыта ли история матчей в Dota 2.")
+        return
+
+    buttons = []
+    for m in matches[:6]:
+        h_name = heroes.get(m.get("hero_id"), {}).get("localized_name", "Герой")
+        won = (m.get("player_slot", 0) < 128) == m.get("radiant_win")
+        icon = "🟢" if won else "🔴"
+        kda = f"{m.get('kills')}/{m.get('deaths')}/{m.get('assists')}"
+        buttons.append([InlineKeyboardButton(
+            text=f"{icon} {h_name} ({kda}) • {format_duration(m.get('duration', 0))}",
+            callback_data=f"match_{m.get('match_id')}_{m.get('hero_id')}",
+        )])
+
+    await callback.message.answer(
+        "🎮 <b>Последние матчи (нажми для разбора):</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("match_"))
+async def cb_match_detail(callback: CallbackQuery):
+    parts = callback.data.split("_")
+    match_id, hero_id = int(parts[1]), int(parts[2])
+    acc_id = USER_ACCOUNTS.get(callback.from_user.id)
+    await callback.answer("Анализируем игру...")
+
+    async with aiohttp.ClientSession() as session:
+        heroes = await get_heroes_map(session)
+        matches = await fetch_json(session, f"{OPENDOTA_API}/players/{acc_id}/recentMatches")
+
+    match = next((m for m in (matches or []) if m.get("match_id") == match_id), None)
+    if not match:
+        await callback.message.answer("Не удалось загрузить детали матча.")
+        return
+
+    h_name = heroes.get(hero_id, {}).get("localized_name", "Герой")
+    tips = analyze_match_mistakes(match, h_name)
+    text = (
+        f"📋 <b>Разбор игры на {h_name}</b>\n"
+        f"⚔️ K/D/A: <b>{match['kills']}/{match['deaths']}/{match['assists']}</b> | "
+        f"CS: <b>{match['last_hits']}</b> | GPM: <b>{match['gold_per_min']}</b>\n\n"
+        "🔍 <b>На что обратить внимание:</b>\n" + "\n".join(tips)
+    )
+    await callback.message.answer(text, parse_mode="HTML")
+
+
+@router.callback_query(F.data == "meta_heroes")
+async def cb_meta_heroes(callback: CallbackQuery):
+    await callback.answer("Загружаем мету...")
+    async with aiohttp.ClientSession() as session:
+        heroes = await get_heroes_map(session)
+    ranked = []
+    for h in heroes.values():
+        picks = h.get("7_pick", 0) + h.get("8_pick", 0)
+        wins = h.get("7_win", 0) + h.get("8_win", 0)
+        if picks >= 50:
+            ranked.append((h.get("localized_name", "?"), (wins / picks) * 100))
+    ranked.sort(key=lambda x: x[1], reverse=True)
+    lines = [f"{i}. <b>{n}</b> — <code>{w:.1f}%</code> WR" for i, (n, w) in enumerate(ranked[:10], 1)]
+    await callback.message.answer("🔥 <b>Топ-10 героев меты:</b>\n\n" + "\n".join(lines), parse_mode="HTML")
+
+
+@router.callback_query(F.data == "counter_pick")
+async def cb_counter_pick(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(UserStates.waiting_hero_name)
+    await callback.message.answer("🛡 Напиши имя вражеского героя на английском (например: <code>Pudge</code>):", parse_mode="HTML")
+    await callback.answer()
+
+
+@router.message(UserStates.waiting_hero_name)
+async def process_hero_counter(message: Message, state: FSMContext):
+    query = (message.text or "").strip().lower()
+    async with aiohttp.ClientSession() as session:
+        heroes = await get_heroes_map(session)
+        target = next((h for h in heroes.values() if query in h.get("localized_name", "").lower()), None)
+        if not target:
+            await message.answer("❌ Герой не найден. Попробуй ещё раз (например: <code>Invoker</code>):", parse_mode="HTML")
+            return
+        matchups = await fetch_json(session, f"{OPENDOTA_API}/heroes/{target['id']}/matchups")
+
+    await state.clear()
+    if not matchups:
+        await message.answer("⚠️ Нет данных по контрпикам.")
+        return
+
+    counters = []
+    for m in matchups:
+        gp = m.get("games_played", 0)
+        if gp >= 30:
+            c_name = heroes.get(m["hero_id"], {}).get("localized_name", "Герой")
+            counters.append((c_name, ((gp - m.get("wins", 0)) / gp) * 100))
+    counters.sort(key=lambda x: x[1], reverse=True)
+    lines = [f"{i}. <b>{n}</b> — <code>{w:.1f}%</code> WR" for i, (n, w) in enumerate(counters[:7], 1)]
+    await message.answer(f"🎯 <b>Лучшие контрпики против {target['localized_name']}:</b>\n\n" + "\n".join(lines), parse_mode="HTML")
+
+
+# ================= ВЕБ-СЕРВЕР RENDER + STEAM OPENID АВТОРИЗАЦИЯ =================
+async def handle_health(request: web.Request) -> web.Response:
+    return web.Response(text="DotaStat bot & Steam Auth running")
+
+
+async def handle_steam_login(request: web.Request) -> web.Response:
+    host_url = f"https://{request.host}"
+    return_to = f"{host_url}/steam_callback"
+    steam_openid = (
+        "https://steamcommunity" + ".com/openid/login"
+        "?openid.ns=http://openid.net"
+        "&openid.mode=checkid_setup"
+        f"&openid.return_to={return_to}"
+        f"&openid.realm={host_url}"
+        "&openid.identity=http://openid.net"
+        "&openid.claimed_id=http://openid.net"
+    )
+    raise web.HTTPFound(location=steam_openid)
+
+
+async def handle_steam_callback(request: web.Request) -> web.Response:
+    claimed_id = request.query.get("openid.claimed_id", "")
+    match = re.search(r"/id/(\d+)$", claimed_id)
+    if not match:
+        return web.Response(text="Ошибка авторизации Steam. Попробуйте снова.", status=400)
+
+    steam_id_64 = int(match.group(1))
+    account_id_32 = steam_id_64 - 76561197960265728
+    raise web.HTTPFound(location=f"{WEBAPP_URL}/?acc={account_id_32}")
+
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", handle_health)
+    app.router.add_get("/steam_login", handle_steam_login)
+    app.router.add_get("/steam_callback", handle_steam_callback)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+
+
+async def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(router)
+    await start_web_server()
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
