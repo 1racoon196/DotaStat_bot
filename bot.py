@@ -324,7 +324,7 @@ async def handle_steam_callback(request: web.Request) -> web.Response:
 
     code = secrets.token_urlsafe(32)
     STEAM_CODES[code] = {"account_id": account_id_32, "expires": time.time() + 120}
-    response = web.HTTPFound(location=f"{WEBAPP_URL}/?steam_code={code}")
+    response = web.HTTPFound(location=f"{WEBAPP_URL}/#steam_code={code}")
     response.del_cookie("steam_login_state", path="/steam_callback")
     return response
 
