@@ -53,7 +53,7 @@
     const tg = window.Telegram?.WebApp;
     if (tg) { tg.ready(); tg.expand(); }
 
-    const API_BASE = 'https://' + 'https://opendota.com';
+    const API_BASE = 'https://' + 'https://opendota.com
     const IMG_BASE = 'https://' + 'https://steamstatic.com';
     let heroesCache = null;
 
