@@ -296,7 +296,6 @@ async def handle_steam_callback(request: web.Request) -> web.Response:
     expected_return_to = f"{AUTH_BASE_URL}/steam_callback?state={state}"
     if (params.get("openid.op_endpoint") != STEAM_OPENID_URL
             or params.get("openid.return_to") != expected_return_to
-            or params.get("openid.realm") != AUTH_BASE_URL + "/"
             or claimed_id != identity):
         return web.Response(text="Ответ Steam не прошёл проверку.", status=400)
 
@@ -304,7 +303,7 @@ async def handle_steam_callback(request: web.Request) -> web.Response:
     if not match:
         return web.Response(text="Steam не вернул корректный идентификатор.", status=400)
 
-    verify_params = dict(params)
+    verify_params = {key: value for key, value in params.items() if key != "state"}
     verify_params["openid.mode"] = "check_authentication"
     timeout = aiohttp.ClientTimeout(total=12)
     try:
