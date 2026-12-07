@@ -277,14 +277,17 @@ async def handle_steam_login(request: web.Request) -> web.Response:
         "openid.identity": "http://specs.openid.net/auth/2.0/identifier_select",
         "openid.claimed_id": "http://specs.openid.net/auth/2.0/identifier_select",
     }
-    raise web.HTTPFound(location=STEAM_OPENID_URL + "?" + urlencode(params))
+    response = web.HTTPFound(location=STEAM_OPENID_URL + "?" + urlencode(params))
+    response.set_cookie("steam_login_state", nonce, max_age=600, httponly=True, secure=True, samesite="Lax", path="/steam_callback")
+    return response
 
 
 async def handle_steam_callback(request: web.Request) -> web.Response:
     _clean_expired_auth_data()
     state = request.query.get("state", "")
     expires = STEAM_PENDING.pop(state, None)
-    if not state or not expires or expires < time.time():
+    if (not state or not expires or expires < time.time()
+            or request.cookies.get("steam_login_state") != state):
         return web.Response(text="Сессия входа истекла. Начните вход заново.", status=400)
 
     params = dict(request.query)
@@ -321,7 +324,9 @@ async def handle_steam_callback(request: web.Request) -> web.Response:
 
     code = secrets.token_urlsafe(32)
     STEAM_CODES[code] = {"account_id": account_id_32, "expires": time.time() + 120}
-    raise web.HTTPFound(location=f"{WEBAPP_URL}/?steam_code={code}")
+    response = web.HTTPFound(location=f"{WEBAPP_URL}/?steam_code={code}")
+    response.del_cookie("steam_login_state", path="/steam_callback")
+    return response
 
 
 async def handle_steam_exchange(request: web.Request) -> web.Response:
