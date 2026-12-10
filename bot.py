@@ -158,6 +158,9 @@ def init_support_db():
                 answer TEXT
             )
         """)
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(support_tickets)").fetchall()}
+        if "reviewed_at" not in columns:
+            db.execute("ALTER TABLE support_tickets ADD COLUMN reviewed_at TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS idx_support_user ON support_tickets(user_id, status)")
 
 
@@ -332,7 +335,7 @@ async def cb_support_answer(callback: CallbackQuery, state: FSMContext):
         return
     await state.set_state(UserStates.waiting_support_answer)
     await state.update_data(support_ticket_id=ticket_id)
-    await callback.message.answer(f"✍️ Напиши ответ для обращения #{ticket_id}. Он будет отправлен пользователю от имени бота.")
+    await callback.message.answer(f"✍️ Напиши ответ для обращения #{ticket_id}. Ответ появится в приложении DotaStat, в разделе «Мои обращения».")
     await callback.answer()
 
 
@@ -349,17 +352,12 @@ async def process_support_answer(message: Message, state: FSMContext, bot: Bot):
     ticket_id = int(data.get("support_ticket_id", 0))
     with support_db() as db:
         ticket = db.execute("SELECT user_id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
-        if not ticket or ticket["status"] != "open":
+        if not ticket or ticket["status"] not in ("open", "reviewing"):
             await state.clear()
             await message.answer("Обращение уже закрыто или не найдено.")
             return
         db.execute("UPDATE support_tickets SET status='answered', answer=?, answered_at=CURRENT_TIMESTAMP WHERE id=?", (answer, ticket_id))
-    try:
-        await bot.send_message(ticket["user_id"], f"💬 <b>Ответ специалиста по обращению #{ticket_id}</b>\n\n{html.escape(answer)}", parse_mode="HTML")
-        await message.answer(f"✅ Ответ по обращению #{ticket_id} отправлен пользователю.")
-    except Exception:
-        logging.exception("Could not deliver support answer for ticket %s", ticket_id)
-        await message.answer("Не удалось доставить ответ пользователю. Проверь, не заблокировал ли он бота.")
+    await message.answer(f"✅ Ответ по обращению #{ticket_id} сохранён. Пользователь увидит его в приложении DotaStat.")
     await state.clear()
 
 
@@ -959,6 +957,40 @@ async def handle_support_create(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "ticket_id": ticket_id}, status=201, headers=_replay_cors_headers())
 
 
+
+
+async def handle_support_my_tickets(request: web.Request) -> web.Response:
+    user, error = _support_auth(request)
+    if error:
+        return error
+    with support_db() as db:
+        rows = db.execute(
+            "SELECT id, question, status, created_at, reviewed_at, answered_at, answer "
+            "FROM support_tickets WHERE user_id=? ORDER BY id DESC LIMIT 50",
+            (user["id"],)
+        ).fetchall()
+    return web.json_response({"tickets": [dict(row) for row in rows]}, headers=_replay_cors_headers())
+
+
+async def handle_support_admin_review(request: web.Request) -> web.Response:
+    _, error = _support_auth(request, admin=True)
+    if error:
+        return error
+    try:
+        ticket_id = int(request.match_info.get("ticket_id", ""))
+    except ValueError:
+        return web.json_response({"error": "invalid_ticket"}, status=400, headers=_replay_cors_headers())
+    with support_db() as db:
+        ticket = db.execute("SELECT id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+        if not ticket:
+            return web.json_response({"error": "not_found"}, status=404, headers=_replay_cors_headers())
+        if ticket["status"] == "open":
+            db.execute(
+                "UPDATE support_tickets SET status='reviewing', reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
+                (ticket_id,)
+            )
+    return web.json_response({"ok": True, "ticket_id": ticket_id, "status": "reviewing"}, headers=_replay_cors_headers())
+
 async def handle_support_admin(request: web.Request) -> web.Response:
     _, error = _support_auth(request, admin=True)
     if error:
@@ -997,16 +1029,7 @@ async def handle_support_admin_reply(request: web.Request) -> web.Response:
             "UPDATE support_tickets SET status='answered', answer=?, answered_at=CURRENT_TIMESTAMP WHERE id=?",
             (answer, ticket_id)
         )
-    try:
-        await request.app["bot"].send_message(
-            ticket["user_id"],
-            f"💬 <b>Ответ специалиста по обращению #{ticket_id}</b>\n\n{html.escape(answer)}",
-            parse_mode="HTML",
-        )
-    except Exception:
-        logging.exception("Support reply delivery failed for ticket %s", ticket_id)
-        return web.json_response({"error": "delivery_failed", "message": "Ответ сохранён, но бот не смог доставить его пользователю."}, status=502, headers=_replay_cors_headers())
-    return web.json_response({"ok": True, "ticket_id": ticket_id}, headers=_replay_cors_headers())
+    return web.json_response({"ok": True, "ticket_id": ticket_id, "delivery": "in_app_only"}, headers=_replay_cors_headers())
 
 
 async def handle_support_options(request: web.Request) -> web.Response:
@@ -1025,10 +1048,14 @@ async def start_web_server(bot: Bot):
     app["bot"] = bot
     app.router.add_get("/", handle_health)
     app.router.add_post("/support/ticket", handle_support_create)
+    app.router.add_get("/support/my-tickets", handle_support_my_tickets)
     app.router.add_get("/support/admin", handle_support_admin)
+    app.router.add_post("/support/admin/{ticket_id}/review", handle_support_admin_review)
     app.router.add_post("/support/admin/{ticket_id}/reply", handle_support_admin_reply)
     app.router.add_route("OPTIONS", "/support/ticket", handle_support_options)
+    app.router.add_route("OPTIONS", "/support/my-tickets", handle_support_options)
     app.router.add_route("OPTIONS", "/support/admin", handle_support_options)
+    app.router.add_route("OPTIONS", "/support/admin/{ticket_id}/review", handle_support_options)
     app.router.add_route("OPTIONS", "/support/admin/{ticket_id}/reply", handle_support_options)
     app.router.add_get("/steam_login", handle_steam_login)
     app.router.add_get("/steam_callback", handle_steam_callback)
