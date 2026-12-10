@@ -36,7 +36,7 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "https://1racoon196" + ".github" + ".io/Dot
 OPENDOTA_API = "https://api." + "opendota" + ".com/api"
 PORT = int(os.getenv("PORT", "8080"))
 AUTH_BASE_URL = os.getenv("AUTH_BASE_URL", "https://dotastat-bot.onrender.com").rstrip("/")
-ADMIN_IDS = {int(value) for value in os.getenv("ADMIN_IDS", "").replace(";", ",").split(",") if value.strip().isdigit()}
+ADMIN_IDS = {int(value) for value in os.getenv("ADMIN_IDS", "883461578").replace(";", ",").split(",") if value.strip().isdigit()}
 SUPPORT_DB_PATH = os.getenv("SUPPORT_DB_PATH", "support_tickets.sqlite3")
 STEAM_OPENID_URL = "https://steamcommunity.com/openid/login"
 STEAM_PENDING: Dict[str, float] = {}
@@ -107,20 +107,12 @@ def analyze_match_mistakes(match: Dict[str, Any], hero_name: str) -> List[str]:
 
 # ================= КЛАВИАТУРЫ =================
 def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
-    acc_id = USER_ACCOUNTS.get(user_id)
-    # The Mini App does not trust account IDs passed in URL parameters.
+    # Главное меню намеренно упрощено до трёх основных действий.
     app_link = WEBAPP_URL
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📱 Открыть DotaStat Mini App", web_app=WebAppInfo(url=app_link))],
-        [
-            InlineKeyboardButton(text="📊 Мои матчи", callback_data="my_matches"),
-            InlineKeyboardButton(text="🔥 Мета патча", callback_data="meta_heroes"),
-        ],
-        [
-            InlineKeyboardButton(text="🛡 Контрпики", callback_data="counter_pick"),
-            InlineKeyboardButton(text="🔗 Привязать ID", callback_data="bind_acc"),
-        ],
-        [InlineKeyboardButton(text="❔ Поддержка", callback_data="support_home")],
+        [InlineKeyboardButton(text="❓ Частые вопросы", callback_data="faq_home")],
+        [InlineKeyboardButton(text="🛟 Техническая поддержка", callback_data="support_ask")],
     ])
 # ================= ОБРАБОТЧИКИ TELEGRAM-БОТА =================
 @router.message(CommandStart())
@@ -167,22 +159,74 @@ def init_support_db():
         db.execute("CREATE INDEX IF NOT EXISTS idx_support_user ON support_tickets(user_id, status)")
 
 
-def support_home_kb():
+def faq_home_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🚀 Как начать пользоваться DotaStat?", callback_data="faq_start")],
-        [InlineKeyboardButton(text="🎮 Как привязать Steam / Account ID?", callback_data="faq_steam")],
-        [InlineKeyboardButton(text="📊 Почему матч не появился?", callback_data="faq_matches")],
-        [InlineKeyboardButton(text="▶️ Как посмотреть разбор реплея?", callback_data="faq_replay")],
-        [InlineKeyboardButton(text="💬 Задать свой вопрос", callback_data="support_ask")],
+        [InlineKeyboardButton(text="📱 Что такое DotaStat?", callback_data="faq_about")],
+        [InlineKeyboardButton(text="🔐 Как подключить Steam?", callback_data="faq_steam")],
+        [InlineKeyboardButton(text="🎮 Где найти свои матчи?", callback_data="faq_matches")],
+        [InlineKeyboardButton(text="📊 Что показывает разбор игры?", callback_data="faq_analysis")],
+        [InlineKeyboardButton(text="🧪 О бета-версии", callback_data="faq_beta")],
+        [InlineKeyboardButton(text="🛟 Нужна помощь специалиста", callback_data="support_ask")],
     ])
 
 
 FAQ_ANSWERS = {
-    "faq_start": "Открой Mini App через кнопку «Открыть DotaStat Mini App» в меню бота. Войди через Steam — после этого можно смотреть матчи и аналитику.",
-    "faq_steam": "Открой профиль в Mini App и выбери вход через Steam. Если привязываешь вручную, отправь боту команду /start и нажми «Привязать ID», затем введи числовой Account ID Dota 2.",
-    "faq_matches": "Новые матчи могут появляться не сразу. Проверь, что профиль Dota 2 открыт для публичной статистики и что ты вошёл в правильный Steam-аккаунт. Иногда обновление истории занимает несколько минут.",
-    "faq_replay": "Открой нужный матч и раздел «Разбор игры». Если реплей доступен, запусти его загрузку и дождись окончания обработки. Для некоторых старых матчей реплей уже может быть недоступен.",
+    "faq_about": (
+        "✨ <b>DotaStat</b> — помощник для разбора твоих игр в Dota 2. "
+        "В Mini App можно открыть профиль, посмотреть историю матчей и изучить статистику, "
+        "а для поддерживаемых матчей — перейти к более подробному разбору."
+    ),
+    "faq_steam": (
+        "🔐 Чтобы начать, открой Mini App кнопкой в главном меню и подключи свой Steam-профиль. "
+        "Убедись, что выбран нужный аккаунт. Если не получается войти или привязать профиль, "
+        "напиши в техническую поддержку."
+    ),
+    "faq_matches": (
+        "🎮 После подключения профиля открой раздел матчей в Mini App. "
+        "История может обновляться с задержкой. Проверь, что история матчей Dota 2 доступна "
+        "для просмотра и что ты подключил правильный Steam-аккаунт."
+    ),
+    "faq_analysis": (
+        "📊 В разборе игры DotaStat собирает доступную статистику матча: показатели героев, "
+        "экономику, ключевые события и другие игровые данные. Набор деталей зависит от того, "
+        "доступен ли реплей и какие данные удалось обработать."
+    ),
+    "faq_beta": (
+        "🧪 <b>DotaStat сейчас находится в бета-версии.</b> Некоторые функции могут работать "
+        "нестабильно, отдельные матчи или показатели могут быть недоступны, а интерфейс и "
+        "аналитика продолжают улучшаться. Спасибо, что тестируешь проект и помогаешь нам "
+        "становиться лучше! Если заметил ошибку — сообщи нам через техническую поддержку."
+    ),
 }
+
+
+@router.callback_query(F.data == "faq_home")
+async def cb_faq_home(callback: CallbackQuery):
+    await callback.message.answer(
+        "📚 <b>Центр знаний DotaStat</b>\n\n"
+        "Рады видеть тебя! Здесь собрали ответы о приложении и его возможностях. "
+        "Выбери интересующую тему ниже.\n\n"
+        "🧪 <i>Напоминаем: проект находится в бета-версии, поэтому некоторые функции "
+        "могут работать неидеально.</i>",
+        reply_markup=faq_home_kb(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("faq_"))
+async def cb_support_faq(callback: CallbackQuery):
+    answer = FAQ_ANSWERS.get(callback.data)
+    if answer:
+        await callback.message.answer(
+            answer,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="📚 К другим вопросам", callback_data="faq_home")],
+                [InlineKeyboardButton(text="🛟 Написать специалисту", callback_data="support_ask")],
+            ]),
+            parse_mode="HTML",
+        )
+    await callback.answer()
 
 
 @router.message(Command("support"))
