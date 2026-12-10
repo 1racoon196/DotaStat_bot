@@ -981,14 +981,23 @@ async def handle_support_admin_review(request: web.Request) -> web.Response:
     except ValueError:
         return web.json_response({"error": "invalid_ticket"}, status=400, headers=_replay_cors_headers())
     with support_db() as db:
-        ticket = db.execute("SELECT id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+        ticket = db.execute("SELECT id, user_id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
         if not ticket:
             return web.json_response({"error": "not_found"}, status=404, headers=_replay_cors_headers())
-        if ticket["status"] == "open":
+        changed = ticket["status"] == "open"
+        if changed:
             db.execute(
                 "UPDATE support_tickets SET status='reviewing', reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
                 (ticket_id,)
             )
+    if changed:
+        try:
+            await request.app["bot"].send_message(
+                ticket["user_id"],
+                f"🔔 <b>Уведомление!</b> Ваш вопрос по обращению #{ticket_id} взят на рассмотрение.\n\nСледить за статусом и получить ответ можно в приложении DotaStat → «Поддержка» → «Мои обращения»."
+            )
+        except Exception:
+            logging.exception("Could not notify user that support ticket %s is under review", ticket_id)
     return web.json_response({"ok": True, "ticket_id": ticket_id, "status": "reviewing"}, headers=_replay_cors_headers())
 
 async def handle_support_admin(request: web.Request) -> web.Response:
@@ -1029,7 +1038,14 @@ async def handle_support_admin_reply(request: web.Request) -> web.Response:
             "UPDATE support_tickets SET status='answered', answer=?, answered_at=CURRENT_TIMESTAMP WHERE id=?",
             (answer, ticket_id)
         )
-    return web.json_response({"ok": True, "ticket_id": ticket_id, "delivery": "in_app_only"}, headers=_replay_cors_headers())
+    try:
+        await request.app["bot"].send_message(
+            ticket["user_id"],
+            f"🔔 <b>Уведомление!</b> На ваше обращение #{ticket_id} поступил ответ специалиста.\n\n📩 Ответ доступен в приложении DotaStat → «Поддержка» → «Мои обращения». В этом сообщении сам ответ не отправляется."
+        )
+    except Exception:
+        logging.exception("Could not notify user that support ticket %s has been answered", ticket_id)
+    return web.json_response({"ok": True, "ticket_id": ticket_id, "delivery": "in_app_and_telegram_notice"}, headers=_replay_cors_headers())
 
 
 async def handle_support_options(request: web.Request) -> web.Response:
