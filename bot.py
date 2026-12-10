@@ -37,7 +37,10 @@ OPENDOTA_API = "https://api." + "opendota" + ".com/api"
 PORT = int(os.getenv("PORT", "8080"))
 AUTH_BASE_URL = os.getenv("AUTH_BASE_URL", "https://dotastat-bot.onrender.com").rstrip("/")
 ADMIN_IDS = {883461578} | {int(value) for value in os.getenv("ADMIN_IDS", "").replace(";", ",").split(",") if value.strip().isdigit()}
-SUPPORT_DB_PATH = os.getenv("SUPPORT_DB_PATH", "support_tickets.sqlite3")
+# Render's persistent disk is usually mounted at /var/data. Set SUPPORT_DB_PATH
+# explicitly if the disk uses another mount path.
+_DEFAULT_SUPPORT_DB = "/var/data/support_tickets.sqlite3" if os.path.isdir("/var/data") else "support_tickets.sqlite3"
+SUPPORT_DB_PATH = os.getenv("SUPPORT_DB_PATH", _DEFAULT_SUPPORT_DB)
 STEAM_OPENID_URL = "https://steamcommunity.com/openid/login"
 STEAM_PENDING: Dict[str, float] = {}
 STEAM_CODES: Dict[str, Dict[str, Any]] = {}
@@ -134,8 +137,11 @@ async def cmd_start(message: Message):
 # ================= ЦЕНТР ПОДДЕРЖКИ =================
 @contextmanager
 def support_db():
-    connection = sqlite3.connect(SUPPORT_DB_PATH)
+    db_dir = os.path.dirname(os.path.abspath(SUPPORT_DB_PATH))
+    os.makedirs(db_dir, exist_ok=True)
+    connection = sqlite3.connect(SUPPORT_DB_PATH, timeout=30)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout=30000")
     try:
         with connection:
             yield connection
@@ -144,6 +150,14 @@ def support_db():
 
 
 def init_support_db():
+    if SUPPORT_DB_PATH == "support_tickets.sqlite3":
+        logging.warning(
+            "SUPPORT_DB_PATH uses the local filesystem. On Render, support tickets may be lost "
+            "after redeploy/restart unless a Persistent Disk is mounted at /var/data or "
+            "SUPPORT_DB_PATH points to a persistent volume."
+        )
+    else:
+        logging.info("Support tickets database path: %s", SUPPORT_DB_PATH)
     with support_db() as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS support_tickets (
