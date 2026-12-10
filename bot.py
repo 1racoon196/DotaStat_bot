@@ -330,7 +330,7 @@ async def cb_support_answer(callback: CallbackQuery, state: FSMContext):
         return
     with support_db() as db:
         ticket = db.execute("SELECT id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
-    if not ticket or ticket["status"] != "open":
+    if not ticket or ticket["status"] not in ("open", "reviewing"):
         await callback.answer("Обращение уже закрыто или не найдено.", show_alert=True)
         return
     await state.set_state(UserStates.waiting_support_answer)
@@ -997,7 +997,7 @@ async def handle_support_admin(request: web.Request) -> web.Response:
         return error
     with support_db() as db:
         counts = {
-            "open": db.execute("SELECT COUNT(*) FROM support_tickets WHERE status='open'").fetchone()[0],
+            "open": db.execute("SELECT COUNT(*) FROM support_tickets WHERE status IN ('open','reviewing')").fetchone()[0],
             "answered": db.execute("SELECT COUNT(*) FROM support_tickets WHERE status='answered'").fetchone()[0],
             "total": db.execute("SELECT COUNT(*) FROM support_tickets").fetchone()[0],
         }
