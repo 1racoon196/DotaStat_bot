@@ -124,6 +124,9 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
 # ================= ОБРАБОТЧИКИ TELEGRAM-БОТА =================
 @router.message(CommandStart())
 async def cmd_start(message: Message):
+    if (message.text or "").strip().endswith(" support"):
+        await message.answer("🛟 <b>Центр поддержки DotaStat</b>\n\nВыбери частый вопрос или задай свой — я передам его специалисту.", reply_markup=support_home_kb(), parse_mode="HTML")
+        return
     await message.answer(
         "👋 <b>Добро пожаловать в DotaStat!</b>\n\n"
         "Жми кнопку ниже, чтобы открыть <b>Mini App</b>, войти через Steam и смотреть разбор своих игр:",
