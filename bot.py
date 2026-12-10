@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import html
+from contextlib import contextmanager
 import secrets
 import time
 from urllib.parse import urlencode, urlsplit
@@ -137,10 +138,15 @@ async def cmd_start(message: Message):
 
 
 # ================= ЦЕНТР ПОДДЕРЖКИ =================
+@contextmanager
 def support_db():
     connection = sqlite3.connect(SUPPORT_DB_PATH)
     connection.row_factory = sqlite3.Row
-    return connection
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 def init_support_db():
