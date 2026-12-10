@@ -122,7 +122,9 @@ async def cmd_start(message: Message):
         return
     await message.answer(
         "👋 <b>Добро пожаловать в DotaStat!</b>\n\n"
-        "Жми кнопку ниже, чтобы открыть <b>Mini App</b>, войти через Steam и смотреть разбор своих игр:",
+        "Твой помощник для статистики и разбора матчей Dota 2.\n"
+        "🧪 <i>Бета-версия: некоторые функции ещё тестируются и могут работать нестабильно.</i>\n\n"
+        "Выбери нужный раздел ниже:",
         reply_markup=main_menu_kb(message.from_user.id),
         parse_mode="HTML",
     )
