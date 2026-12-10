@@ -72,10 +72,15 @@ def format_duration(seconds: int) -> str:
 
 def analyze_match_mistakes(match: Dict[str, Any], hero_name: str) -> List[str]:
     tips = []
-    duration_min = max(match.get("duration", 0) / 60, 1)
-    deaths = match.get("deaths", 0)
-    last_hits = match.get("last_hits", 0)
-    gpm = match.get("gold_per_min", 0)
+    def number(key: str) -> float:
+        try:
+            return float(match.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    duration_min = max(number("duration") / 60, 1)
+    deaths = number("deaths")
+    last_hits = number("last_hits")
+    gpm = number("gold_per_min")
 
     if deaths / duration_min >= 0.28:
         tips.append(f"• <b>Частые смерти ({deaths} за {int(duration_min)} мин):</b> проверь вижен и позиционку.")
@@ -91,7 +96,8 @@ def analyze_match_mistakes(match: Dict[str, Any], hero_name: str) -> List[str]:
 # ================= КЛАВИАТУРЫ =================
 def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     acc_id = USER_ACCOUNTS.get(user_id)
-    app_link = f"{WEBAPP_URL}/?acc={acc_id}" if acc_id else WEBAPP_URL
+    # The Mini App does not trust account IDs passed in URL parameters.
+    app_link = WEBAPP_URL
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📱 Открыть DotaStat Mini App", web_app=WebAppInfo(url=app_link))],
         [
@@ -127,8 +133,8 @@ async def cb_bind_acc(callback: CallbackQuery, state: FSMContext):
 @router.message(UserStates.waiting_account_id)
 async def process_account_id(message: Message, state: FSMContext):
     text = (message.text or "").strip()
-    if not text.isdigit():
-        await message.answer("❌ Нужны только цифры. Попробуй ещё раз:")
+    if not text.isdigit() or not (1 <= int(text) <= 0xFFFFFFFF):
+        await message.answer("❌ Введи корректный числовой Account ID Dota 2 (от 1 до 4294967295):")
         return
     acc_id = int(text)
     USER_ACCOUNTS[message.from_user.id] = acc_id
@@ -175,9 +181,20 @@ async def cb_my_matches(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("match_"))
 async def cb_match_detail(callback: CallbackQuery):
-    parts = callback.data.split("_")
-    match_id, hero_id = int(parts[1]), int(parts[2])
+    try:
+        parts = (callback.data or "").split("_")
+        if len(parts) != 3:
+            raise ValueError("Invalid callback payload")
+        match_id, hero_id = int(parts[1]), int(parts[2])
+        if match_id <= 0 or hero_id <= 0:
+            raise ValueError("Invalid match or hero ID")
+    except (TypeError, ValueError, IndexError):
+        await callback.answer("Не удалось распознать матч. Открой список матчей заново.", show_alert=True)
+        return
     acc_id = USER_ACCOUNTS.get(callback.from_user.id)
+    if not acc_id:
+        await callback.answer("Привязка аккаунта потерялась после перезапуска. Привяжи ID заново.", show_alert=True)
+        return
     await callback.answer("Анализируем игру...")
 
     async with aiohttp.ClientSession() as session:
@@ -285,11 +302,13 @@ async def handle_steam_login(request: web.Request) -> web.Response:
 async def handle_steam_callback(request: web.Request) -> web.Response:
     _clean_expired_auth_data()
     state = request.query.get("state", "")
-    expires = STEAM_PENDING.pop(state, None)
+    expires = STEAM_PENDING.get(state)
     if (not state or not expires or expires < time.time()
             or request.cookies.get("steam_login_state") != state):
         return web.Response(text="Сессия входа истекла. Начните вход заново.", status=400)
-
+    if any(len(request.query.getall(key, [])) != 1 for key in request.query):
+        return web.Response(text="Ответ Steam содержит повторяющиеся параметры.", status=400)
+    STEAM_PENDING.pop(state, None)
     params = dict(request.query)
     claimed_id = params.get("openid.claimed_id", "")
     identity = params.get("openid.identity", "")
