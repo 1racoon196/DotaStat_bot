@@ -276,6 +276,7 @@ REPLAY_RESULTS: Dict[int, Dict[str, Any]] = {}
 REPLAY_TASKS = set()
 REPLAY_SEMAPHORE = asyncio.Semaphore(1)
 MAX_REPLAY_CACHE = 3
+REPLAY_LAST_REQUEST: Dict[str, float] = {}
 
 
 def _webapp_origin() -> str:
@@ -310,7 +311,7 @@ def _download_and_parse_replay(match_id: int) -> Dict[str, Any]:
 
     with tempfile.TemporaryDirectory(prefix=f"dotastat-{match_id}-") as tmp:
         gem.fetch_replay(match_id, tmp)
-        candidates = list(Path(tmp).glob("*.dem"))
+        candidates = list(Path(tmp).rglob("*.dem"))
         if not candidates:
             raise RuntimeError("OpenDota не вернула распакованный .dem-файл. Возможно, реплей уже недоступен.")
         result = _serialize_replay_frames(candidates[0])
@@ -343,6 +344,11 @@ async def handle_replay_parse(request: web.Request) -> web.Response:
             raise ValueError
     except (TypeError, ValueError):
         return web.json_response({"error": "invalid_match_id"}, status=400, headers=_replay_cors_headers())
+    client_key = request.remote or "unknown"
+    now = time.time()
+    if now - REPLAY_LAST_REQUEST.get(client_key, 0) < 10:
+        return web.json_response({"status": "rate_limited", "message": "Подожди несколько секунд перед следующим запросом."}, status=429, headers=_replay_cors_headers())
+    REPLAY_LAST_REQUEST[client_key] = now
     if match_id in REPLAY_RESULTS:
         return web.json_response(REPLAY_JOBS.get(match_id, {"status": "ready"}), headers=_replay_cors_headers())
     if REPLAY_JOBS.get(match_id, {}).get("status") in {"queued", "processing"}:
