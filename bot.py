@@ -232,8 +232,8 @@ async def cb_support_faq(callback: CallbackQuery):
 @router.message(Command("faq"))
 async def cmd_faq(message: Message):
     await message.answer(
-        "📚 <b>Центр знаний DotaStat</b>\\n\\n"
-        "Здесь собрали короткие ответы о приложении. Выбери тему ниже.\\n\\n"
+        "📚 <b>Центр знаний DotaStat</b>\n\n"
+        "Здесь собрали короткие ответы о приложении. Выбери тему ниже.\n\n"
         "🧪 <i>DotaStat находится в бета-версии: некоторые функции могут работать нестабильно.</i>",
         reply_markup=faq_home_kb(),
         parse_mode="HTML",
@@ -244,9 +244,9 @@ async def cmd_faq(message: Message):
 async def cmd_support(message: Message, state: FSMContext):
     await state.set_state(UserStates.waiting_support_question)
     await message.answer(
-        "🛟 <b>Техническая поддержка DotaStat</b>\\n\\n"
+        "🛟 <b>Техническая поддержка DotaStat</b>\n\n"
         "Опиши свою проблему одним сообщением — мы перешлём её специалисту. "
-        "Когда администратор подготовит ответ, бот пришлёт его сюда.\\n\\n"
+        "Когда администратор подготовит ответ, бот пришлёт его сюда.\n\n"
         "🧪 Проект пока в бета-версии. Если столкнулся с ошибкой, по возможности укажи, "
         "что именно нажимал и что произошло.",
         parse_mode="HTML",
@@ -266,7 +266,7 @@ async def cb_support_home(callback: CallbackQuery):
 @router.callback_query(F.data == "support_ask")
 async def cb_support_ask(callback: CallbackQuery, state: FSMContext):
     await state.set_state(UserStates.waiting_support_question)
-    await callback.message.answer("🛟 <b>Техническая поддержка DotaStat</b>\\n\\nОпиши свою проблему одним сообщением — мы перешлём её специалисту. Когда администратор ответит, бот пришлёт ответ сюда.\\n\\n🧪 <i>Сейчас DotaStat в бета-версии. Если можешь, укажи шаги, после которых возникла ошибка.</i>", parse_mode="HTML")
+    await callback.message.answer("🛟 <b>Техническая поддержка DotaStat</b>\n\nОпиши свою проблему одним сообщением — мы перешлём её специалисту. Когда администратор ответит, бот пришлёт ответ сюда.\n\n🧪 <i>Сейчас DotaStat в бета-версии. Если можешь, укажи шаги, после которых возникла ошибка.</i>", parse_mode="HTML")
     await callback.answer()
 
 
