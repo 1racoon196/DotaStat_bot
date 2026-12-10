@@ -7,6 +7,8 @@ import tempfile
 from pathlib import Path
 import os
 import re
+import sqlite3
+import html
 import secrets
 import time
 from urllib.parse import urlencode, urlsplit
@@ -33,6 +35,8 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "https://1racoon196" + ".github" + ".io/Dot
 OPENDOTA_API = "https://api." + "opendota" + ".com/api"
 PORT = int(os.getenv("PORT", "8080"))
 AUTH_BASE_URL = os.getenv("AUTH_BASE_URL", "https://dotastat-bot.onrender.com").rstrip("/")
+ADMIN_IDS = {int(value) for value in os.getenv("ADMIN_IDS", "").replace(";", ",").split(",") if value.strip().isdigit()}
+SUPPORT_DB_PATH = os.getenv("SUPPORT_DB_PATH", "support_tickets.sqlite3")
 STEAM_OPENID_URL = "https://steamcommunity.com/openid/login"
 STEAM_PENDING: Dict[str, float] = {}
 STEAM_CODES: Dict[str, Dict[str, Any]] = {}
@@ -47,6 +51,8 @@ HEROES_CACHE: Dict[int, Dict[str, Any]] = {}
 class UserStates(StatesGroup):
     waiting_account_id = State()
     waiting_hero_name = State()
+    waiting_support_question = State()
+    waiting_support_answer = State()
 
 
 # ================= РАБОТА С OPENDOTA API =================
@@ -113,6 +119,7 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🛡 Контрпики", callback_data="counter_pick"),
             InlineKeyboardButton(text="🔗 Привязать ID", callback_data="bind_acc"),
         ],
+        [InlineKeyboardButton(text="❔ Поддержка", callback_data="support_home")],
     ])
 # ================= ОБРАБОТЧИКИ TELEGRAM-БОТА =================
 @router.message(CommandStart())
@@ -123,6 +130,189 @@ async def cmd_start(message: Message):
         reply_markup=main_menu_kb(message.from_user.id),
         parse_mode="HTML",
     )
+
+
+
+# ================= ЦЕНТР ПОДДЕРЖКИ =================
+def support_db():
+    connection = sqlite3.connect(SUPPORT_DB_PATH)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def init_support_db():
+    with support_db() as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS support_tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                display_name TEXT,
+                question TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                answered_at TEXT,
+                answer TEXT
+            )
+        """)
+        db.execute("CREATE INDEX IF NOT EXISTS idx_support_user ON support_tickets(user_id, status)")
+
+
+def support_home_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🚀 Как начать пользоваться DotaStat?", callback_data="faq_start")],
+        [InlineKeyboardButton(text="🎮 Как привязать Steam / Account ID?", callback_data="faq_steam")],
+        [InlineKeyboardButton(text="📊 Почему матч не появился?", callback_data="faq_matches")],
+        [InlineKeyboardButton(text="▶️ Как посмотреть разбор реплея?", callback_data="faq_replay")],
+        [InlineKeyboardButton(text="💬 Задать свой вопрос", callback_data="support_ask")],
+    ])
+
+
+FAQ_ANSWERS = {
+    "faq_start": "Открой Mini App через кнопку «Открыть DotaStat Mini App» в меню бота. Войди через Steam — после этого можно смотреть матчи и аналитику.",
+    "faq_steam": "Открой профиль в Mini App и выбери вход через Steam. Если привязываешь вручную, отправь боту команду /start и нажми «Привязать ID», затем введи числовой Account ID Dota 2.",
+    "faq_matches": "Новые матчи могут появляться не сразу. Проверь, что профиль Dota 2 открыт для публичной статистики и что ты вошёл в правильный Steam-аккаунт. Иногда обновление истории занимает несколько минут.",
+    "faq_replay": "Открой нужный матч и раздел «Разбор игры». Если реплей доступен, запусти его загрузку и дождись окончания обработки. Для некоторых старых матчей реплей уже может быть недоступен.",
+}
+
+
+@router.message(Command("support"))
+async def cmd_support(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("🛟 <b>Центр поддержки DotaStat</b>\n\nВыбери частый вопрос или напиши нам напрямую — обращение попадёт специалисту.", reply_markup=support_home_kb(), parse_mode="HTML")
+
+
+@router.callback_query(F.data == "support_home")
+async def cb_support_home(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer("🛟 <b>Центр поддержки DotaStat</b>\n\nВыбери частый вопрос или задай свой — я передам его специалисту.", reply_markup=support_home_kb(), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("faq_"))
+async def cb_support_faq(callback: CallbackQuery):
+    answer = FAQ_ANSWERS.get(callback.data)
+    if answer:
+        await callback.message.answer("💡 " + answer, reply_markup=support_home_kb())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "support_ask")
+async def cb_support_ask(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(UserStates.waiting_support_question)
+    await callback.message.answer("✍️ Опиши проблему одним сообщением. Я передам её специалисту. Как только администратор ответит, ты получишь ответ здесь.")
+    await callback.answer()
+
+
+@router.message(UserStates.waiting_support_question)
+async def process_support_question(message: Message, state: FSMContext, bot: Bot):
+    question = (message.text or message.caption or "").strip()
+    if not question:
+        await message.answer("Пожалуйста, отправь вопрос текстом.")
+        return
+    if len(question) > 3500:
+        await message.answer("Сообщение слишком длинное. Сократи вопрос до 3500 символов.")
+        return
+    user = message.from_user
+    with support_db() as db:
+        cur = db.execute(
+            "INSERT INTO support_tickets(user_id, username, display_name, question) VALUES(?,?,?,?)",
+            (user.id, user.username or "", user.full_name or "", question)
+        )
+        ticket_id = cur.lastrowid
+    await state.clear()
+    await message.answer(f"✅ Обращение #{ticket_id} принято.\n\n<b>Перенаправляю специалисту.</b> Ответ придёт сюда в этот чат.", parse_mode="HTML")
+    if not ADMIN_IDS:
+        logging.error("SUPPORT: ADMIN_IDS is empty; ticket #%s saved but not forwarded", ticket_id)
+        await message.answer("Сейчас специалисты не подключены к уведомлениям. Обращение сохранено, но ответ может задержаться.")
+        return
+    admin_text = (
+        f"🆕 <b>Новое обращение #{ticket_id}</b>\n"
+        f"От: {html.escape(user.full_name or 'Пользователь')} "
+        f"(@{html.escape(user.username or 'нет username')})\n"
+        f"Telegram ID: <code>{user.id}</code>\n\n"
+        f"{html.escape(question)}"
+    )
+    admin_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"✉️ Ответить на #{ticket_id}", callback_data=f"support_answer:{ticket_id}")]
+    ])
+    delivered = 0
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, admin_text, parse_mode="HTML", reply_markup=admin_kb)
+            delivered += 1
+        except Exception:
+            logging.exception("Could not notify support admin %s", admin_id)
+    if not delivered:
+        await message.answer("Не удалось уведомить специалистов автоматически. Попробуй позже или напиши @dotastatick_bot ещё раз.")
+
+
+@router.callback_query(F.data.startswith("support_answer:"))
+async def cb_support_answer(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Отвечать на обращения могут только администраторы.", show_alert=True)
+        return
+    try:
+        ticket_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный номер обращения.", show_alert=True)
+        return
+    with support_db() as db:
+        ticket = db.execute("SELECT id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+    if not ticket or ticket["status"] != "open":
+        await callback.answer("Обращение уже закрыто или не найдено.", show_alert=True)
+        return
+    await state.set_state(UserStates.waiting_support_answer)
+    await state.update_data(support_ticket_id=ticket_id)
+    await callback.message.answer(f"✍️ Напиши ответ для обращения #{ticket_id}. Он будет отправлен пользователю от имени бота.")
+    await callback.answer()
+
+
+@router.message(UserStates.waiting_support_answer)
+async def process_support_answer(message: Message, state: FSMContext, bot: Bot):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    answer = (message.text or "").strip()
+    if not answer:
+        await message.answer("Ответ должен быть текстовым сообщением.")
+        return
+    data = await state.get_data()
+    ticket_id = int(data.get("support_ticket_id", 0))
+    with support_db() as db:
+        ticket = db.execute("SELECT user_id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+        if not ticket or ticket["status"] != "open":
+            await state.clear()
+            await message.answer("Обращение уже закрыто или не найдено.")
+            return
+        db.execute("UPDATE support_tickets SET status='answered', answer=?, answered_at=CURRENT_TIMESTAMP WHERE id=?", (answer, ticket_id))
+    try:
+        await bot.send_message(ticket["user_id"], f"💬 <b>Ответ специалиста по обращению #{ticket_id}</b>\n\n{html.escape(answer)}", parse_mode="HTML")
+        await message.answer(f"✅ Ответ по обращению #{ticket_id} отправлен пользователю.")
+    except Exception:
+        logging.exception("Could not deliver support answer for ticket %s", ticket_id)
+        await message.answer("Не удалось доставить ответ пользователю. Проверь, не заблокировал ли он бота.")
+    await state.clear()
+
+
+@router.message(Command("support_open"))
+async def cmd_support_open(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    with support_db() as db:
+        rows = db.execute("SELECT id, user_id, display_name, question, created_at FROM support_tickets WHERE status='open' ORDER BY id DESC LIMIT 20").fetchall()
+    if not rows:
+        await message.answer("Открытых обращений нет.")
+        return
+    for row in rows:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"Ответить #{row['id']}", callback_data=f"support_answer:{row['id']}")]
+        ])
+        await message.answer(
+            f"🆕 <b>Обращение #{row['id']}</b>\nОт: {html.escape(row['display_name'] or '')} (ID <code>{row['user_id']}</code>)\n{html.escape(row['question'][:2500])}",
+            parse_mode="HTML", reply_markup=kb
+        )
+
 
 
 @router.callback_query(F.data == "bind_acc")
@@ -636,6 +826,7 @@ async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
     bot = Bot(token=BOT_TOKEN)
+    init_support_db()
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
     await start_web_server()
