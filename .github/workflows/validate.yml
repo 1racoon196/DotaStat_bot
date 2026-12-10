@@ -1,0 +1,25 @@
+name: Validate DotaStat bot
+on:
+  push:
+    branches: [main, audit-fixes]
+  pull_request:
+    branches: [main]
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile Python source
+        run: python -m py_compile bot.py
+      - name: Validate requirements
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          lines=[x.strip() for x in Path("requirements.txt").read_text().splitlines() if x.strip() and not x.lstrip().startswith("#")]
+          assert "aiogram" in lines
+          assert "aiohttp" in lines
+          print("Required runtime dependencies are declared")
+          PY
