@@ -1,7 +1,7 @@
 name: Validate DotaStat bot
 on:
   push:
-    branches: [main, audit-fixes]
+    branches: [main, audit-fixes, feature/replay-parser-api]
   pull_request:
     branches: [main]
 jobs:
@@ -21,5 +21,6 @@ jobs:
           lines=[x.strip() for x in Path("requirements.txt").read_text().splitlines() if x.strip() and not x.lstrip().startswith("#")]
           assert "aiogram" in lines
           assert "aiohttp" in lines
+          assert "gem-dota==0.14.0" in lines
           print("Required runtime dependencies are declared")
           PY
