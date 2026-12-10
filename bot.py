@@ -297,8 +297,7 @@ async def process_support_question(message: Message, state: FSMContext, bot: Bot
         return
     if len(question) > 3500:
         await message.answer("Сообщение слишком длинное. Сократи вопрос до 3500 символов.")
-        return
-    user = message.from_user
+        return    user = message.from_user
     with support_db() as db:
         cur = db.execute(
             "INSERT INTO support_tickets(user_id, username, display_name, question) VALUES(?,?,?,?)",
@@ -374,7 +373,7 @@ async def process_support_answer(message: Message, state: FSMContext, bot: Bot):
     try:
         await bot.send_message(
             ticket["user_id"],
-            f"🔔 <b>Уведомление!</b> На ваше обращение #{ticket_id} поступил ответ специалиста.\n\n📩 Ответ доступен в приложении DotaStat → «Поддержка» → «Мои обращения». Сам ответ находится только в приложении."
+            f"🔔 Уведомление! На ваше обращение #{ticket_id} поступил ответ специалиста.\n\n📩 Ответ доступен в приложении DotaStat → «Поддержка» → «Мои обращения». Сам ответ находится только в приложении."
         )
     except Exception:
         logging.exception("Could not notify user that support ticket %s has been answered", ticket_id)
@@ -598,7 +597,6 @@ def _serialize_replay_frames(demo_path: Path) -> Dict[str, Any]:
 
 def _download_and_parse_replay(match_id: int) -> Dict[str, Any]:
     import gem
-
     with tempfile.TemporaryDirectory(prefix=f"dotastat-{match_id}-") as tmp:
         gem.fetch_replay(match_id, tmp)
         candidates = list(Path(tmp).rglob("*.dem"))
@@ -898,7 +896,6 @@ SUPPORT_SUBMIT_LIMIT: Dict[int, float] = {}
 def _support_origin_ok(request: web.Request) -> bool:
     return request.headers.get("Origin", "") == _webapp_origin()
 
-
 def _verify_telegram_webapp(request: web.Request) -> Optional[Dict[str, Any]]:
     if not BOT_TOKEN:
         return None
@@ -1015,7 +1012,7 @@ async def handle_support_admin_review(request: web.Request) -> web.Response:
         try:
             await request.app["bot"].send_message(
                 ticket["user_id"],
-                f"🔔 <b>Уведомление!</b> Ваш вопрос по обращению #{ticket_id} взят на рассмотрение.\n\nСледить за статусом и получить ответ можно в приложении DotaStat → «Поддержка» → «Мои обращения»."
+                f"🔔 Уведомление! Ваш вопрос по обращению #{ticket_id} взят на рассмотрение.\n\nСледить за статусом и получить ответ можно в приложении DotaStat → «Поддержка» → «Мои обращения»."
             )
         except Exception:
             logging.exception("Could not notify user that support ticket %s is under review", ticket_id)
@@ -1062,7 +1059,7 @@ async def handle_support_admin_reply(request: web.Request) -> web.Response:
     try:
         await request.app["bot"].send_message(
             ticket["user_id"],
-            f"🔔 <b>Уведомление!</b> На ваше обращение #{ticket_id} поступил ответ специалиста.\n\n📩 Ответ доступен в приложении DotaStat → «Поддержка» → «Мои обращения». В этом сообщении сам ответ не отправляется."
+            f"🔔 Уведомление! На ваше обращение #{ticket_id} поступил ответ специалиста.\n\n📩 Ответ доступен в приложении DotaStat → «Поддержка» → «Мои обращения». В этом сообщении сам ответ не отправляется."
         )
     except Exception:
         logging.exception("Could not notify user that support ticket %s has been answered", ticket_id)
