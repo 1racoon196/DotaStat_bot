@@ -1,5 +1,8 @@
 import asyncio
 import logging
+import json
+import tempfile
+from pathlib import Path
 import os
 import re
 import secrets
@@ -267,6 +270,121 @@ async def process_hero_counter(message: Message, state: FSMContext):
     await message.answer(f"🎯 <b>Лучшие контрпики против {target['localized_name']}:</b>\n\n" + "\n".join(lines), parse_mode="HTML")
 
 
+# ================= DOTA 2 REPLAY PARSER API =================
+REPLAY_JOBS: Dict[int, Dict[str, Any]] = {}
+REPLAY_RESULTS: Dict[int, Dict[str, Any]] = {}
+REPLAY_TASKS = set()
+REPLAY_SEMAPHORE = asyncio.Semaphore(1)
+MAX_REPLAY_CACHE = 3
+
+
+def _webapp_origin() -> str:
+    parsed = urlsplit(WEBAPP_URL)
+    return parsed.scheme + "://" + parsed.netloc
+
+
+def _replay_cors_headers() -> Dict[str, str]:
+    return {"Access-Control-Allow-Origin": _webapp_origin(), "Vary": "Origin", "Cache-Control": "no-store"}
+
+
+def _serialize_replay_frames(demo_path: Path) -> Dict[str, Any]:
+    import gem
+
+    frames = gem.parse_to_dataframe(str(demo_path))
+    payload: Dict[str, Any] = {"match_id": int(demo_path.stem), "tables": {}, "sampling": {}}
+    for name, frame in frames.items():
+        if not hasattr(frame, "to_json"):
+            continue
+        row_count = len(frame)
+        limit = 25000 if name == "positions" else 12000 if name in {"combat_log", "events"} else 5000
+        if row_count > limit:
+            step = (row_count + limit - 1) // limit
+            frame = frame.iloc[::step]
+            payload["sampling"][name] = {"original_rows": row_count, "returned_rows": len(frame), "every_nth_row": step}
+        payload["tables"][name] = json.loads(frame.to_json(orient="records"))
+    return payload
+
+
+def _download_and_parse_replay(match_id: int) -> Dict[str, Any]:
+    import gem
+
+    with tempfile.TemporaryDirectory(prefix=f"dotastat-{match_id}-") as tmp:
+        gem.fetch_replay(match_id, tmp)
+        candidates = list(Path(tmp).glob("*.dem"))
+        if not candidates:
+            raise RuntimeError("OpenDota не вернула распакованный .dem-файл. Возможно, реплей уже недоступен.")
+        result = _serialize_replay_frames(candidates[0])
+        result["match_id"] = match_id
+        return result
+
+
+async def _run_replay_parse(match_id: int) -> None:
+    async with REPLAY_SEMAPHORE:
+        REPLAY_JOBS[match_id] = {"status": "processing", "message": "Скачиваем и разбираем реплей Dota 2"}
+        try:
+            data = await asyncio.to_thread(_download_and_parse_replay, match_id)
+            REPLAY_RESULTS[match_id] = data
+            REPLAY_JOBS[match_id] = {"status": "ready", "message": "Реплей разобран", "tables": list(data.get("tables", {}).keys()), "sampling": data.get("sampling", {})}
+            while len(REPLAY_RESULTS) > MAX_REPLAY_CACHE:
+                oldest = next(iter(REPLAY_RESULTS))
+                REPLAY_RESULTS.pop(oldest, None)
+                REPLAY_JOBS.pop(oldest, None)
+        except Exception as exc:
+            logging.exception("Replay parsing failed for match %s", match_id)
+            REPLAY_JOBS[match_id] = {"status": "error", "message": str(exc)[:400]}
+
+
+async def handle_replay_parse(request: web.Request) -> web.Response:
+    if request.headers.get("Origin", "") != _webapp_origin():
+        return web.json_response({"error": "origin_not_allowed"}, status=403)
+    try:
+        match_id = int(request.match_info.get("match_id", ""))
+        if match_id <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return web.json_response({"error": "invalid_match_id"}, status=400, headers=_replay_cors_headers())
+    if match_id in REPLAY_RESULTS:
+        return web.json_response(REPLAY_JOBS.get(match_id, {"status": "ready"}), headers=_replay_cors_headers())
+    if REPLAY_JOBS.get(match_id, {}).get("status") in {"queued", "processing"}:
+        return web.json_response(REPLAY_JOBS[match_id], status=202, headers=_replay_cors_headers())
+    if sum(1 for job in REPLAY_JOBS.values() if job.get("status") in {"queued", "processing"}) >= 2:
+        return web.json_response({"status": "busy", "message": "Очередь разбора занята. Попробуй чуть позже."}, status=429, headers=_replay_cors_headers())
+    REPLAY_JOBS[match_id] = {"status": "queued", "message": "Матч добавлен в очередь"}
+    task = asyncio.create_task(_run_replay_parse(match_id))
+    REPLAY_TASKS.add(task)
+    task.add_done_callback(REPLAY_TASKS.discard)
+    return web.json_response(REPLAY_JOBS[match_id], status=202, headers=_replay_cors_headers())
+
+
+async def handle_replay_result(request: web.Request) -> web.Response:
+    if request.headers.get("Origin", "") != _webapp_origin():
+        return web.json_response({"error": "origin_not_allowed"}, status=403)
+    try:
+        match_id = int(request.match_info.get("match_id", ""))
+        if match_id <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return web.json_response({"error": "invalid_match_id"}, status=400, headers=_replay_cors_headers())
+    job = REPLAY_JOBS.get(match_id)
+    if not job:
+        return web.json_response({"status": "not_found", "message": "Для этого матча ещё не запускали полный разбор."}, status=404, headers=_replay_cors_headers())
+    response = dict(job)
+    if job.get("status") == "ready":
+        response["data"] = REPLAY_RESULTS.get(match_id)
+    return web.json_response(response, headers=_replay_cors_headers())
+
+
+async def handle_replay_options(request: web.Request) -> web.Response:
+    if request.headers.get("Origin", "") != _webapp_origin():
+        return web.Response(status=403)
+    return web.Response(status=204, headers={
+        **_replay_cors_headers(),
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Max-Age": "600",
+    })
+
+
 # ================= ВЕБ-СЕРВЕР RENDER + STEAM OPENID АВТОРИЗАЦИЯ =================
 async def handle_health(request: web.Request) -> web.Response:
     return web.Response(text="DotaStat bot & Steam Auth running")
@@ -392,6 +510,10 @@ async def start_web_server():
     app.router.add_get("/", handle_health)
     app.router.add_get("/steam_login", handle_steam_login)
     app.router.add_get("/steam_callback", handle_steam_callback)
+    app.router.add_post("/replay/{match_id}/parse", handle_replay_parse)
+    app.router.add_get("/replay/{match_id}", handle_replay_result)
+    app.router.add_route("OPTIONS", "/replay/{match_id}/parse", handle_replay_options)
+    app.router.add_route("OPTIONS", "/replay/{match_id}", handle_replay_options)
     app.router.add_post("/steam_exchange", handle_steam_exchange)
     app.router.add_route("OPTIONS", "/steam_exchange", handle_steam_exchange_options)
     runner = web.AppRunner(app)
