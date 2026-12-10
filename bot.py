@@ -1,5 +1,7 @@
 import asyncio
+import bz2
 import logging
+import shutil
 import json
 import tempfile
 from pathlib import Path
@@ -330,6 +332,95 @@ def _download_and_parse_replay(match_id: int) -> Dict[str, Any]:
         return result
 
 
+def _decompress_uploaded_replay(source: Path, destination: Path) -> None:
+    with bz2.open(source, "rb") as compressed, destination.open("wb") as output:
+        shutil.copyfileobj(compressed, output, length=1024 * 1024)
+
+
+async def _run_uploaded_replay(match_id: int, demo_path: Path, work_dir: Path) -> None:
+    async with REPLAY_SEMAPHORE:
+        REPLAY_JOBS[match_id] = {"status": "processing", "message": "Разбираем загруженный реплей Dota 2"}
+        try:
+            data = await asyncio.to_thread(_serialize_replay_frames, demo_path)
+            data["match_id"] = match_id
+            data["replay_source"] = "uploaded"
+            REPLAY_RESULTS[match_id] = data
+            REPLAY_JOBS[match_id] = {
+                "status": "ready",
+                "message": "Реплей разобран",
+                "tables": list(data.get("tables", {}).keys()),
+                "sampling": data.get("sampling", {}),
+            }
+            while len(REPLAY_RESULTS) > MAX_REPLAY_CACHE:
+                oldest = next(iter(REPLAY_RESULTS))
+                REPLAY_RESULTS.pop(oldest, None)
+                REPLAY_JOBS.pop(oldest, None)
+        except Exception as exc:
+            logging.exception("Uploaded replay parsing failed for match %s", match_id)
+            REPLAY_JOBS[match_id] = {"status": "error", "message": str(exc)[:400]}
+        finally:
+            await asyncio.to_thread(shutil.rmtree, work_dir, True)
+
+
+async def handle_replay_upload(request: web.Request) -> web.Response:
+    if request.headers.get("Origin", "") != _webapp_origin():
+        return web.json_response({"error": "origin_not_allowed"}, status=403, headers=_replay_cors_headers())
+    try:
+        match_id = int(request.match_info.get("match_id", ""))
+        if match_id <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return web.json_response({"error": "invalid_match_id"}, status=400, headers=_replay_cors_headers())
+
+    max_bytes = 512 * 1024 * 1024
+    if request.content_length and request.content_length > max_bytes:
+        return web.json_response({"status": "error", "message": "Файл слишком большой. Максимум — 512 МБ."}, status=413, headers=_replay_cors_headers())
+    if REPLAY_JOBS.get(match_id, {}).get("status") in {"queued", "processing"}:
+        return web.json_response({"status": "busy", "message": "Этот матч уже обрабатывается."}, status=409, headers=_replay_cors_headers())
+
+    work_dir = Path(tempfile.mkdtemp(prefix=f"dotastat-upload-{match_id}-"))
+    source_path = work_dir / "upload"
+    try:
+        multipart = await request.multipart()
+        part = await multipart.next()
+        if part is None or part.name != "replay" or not part.filename:
+            raise ValueError("Выбери файл реплея .dem или .dem.bz2.")
+        filename = part.filename.lower()
+        if not (filename.endswith(".dem") or filename.endswith(".dem.bz2") or filename.endswith(".bz2")):
+            raise ValueError("Поддерживаются только файлы .dem и .dem.bz2.")
+        written = 0
+        with source_path.open("wb") as output:
+            while True:
+                chunk = await part.read_chunk(size=1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise ValueError("Файл слишком большой. Максимум — 512 МБ.")
+                output.write(chunk)
+        if written < 1024:
+            raise ValueError("Файл реплея пустой или повреждён.")
+        if filename.endswith(".bz2"):
+            demo_path = work_dir / f"{match_id}.dem"
+            await asyncio.to_thread(_decompress_uploaded_replay, source_path, demo_path)
+            source_path.unlink(missing_ok=True)
+        else:
+            demo_path = work_dir / f"{match_id}.dem"
+            source_path.rename(demo_path)
+        REPLAY_JOBS[match_id] = {"status": "queued", "message": "Файл загружен, начинаем разбор"}
+        task = asyncio.create_task(_run_uploaded_replay(match_id, demo_path, work_dir))
+        REPLAY_TASKS.add(task)
+        task.add_done_callback(REPLAY_TASKS.discard)
+        return web.json_response(REPLAY_JOBS[match_id], status=202, headers=_replay_cors_headers())
+    except (ValueError, OSError, EOFError) as exc:
+        await asyncio.to_thread(shutil.rmtree, work_dir, True)
+        return web.json_response({"status": "error", "message": str(exc)[:300]}, status=400, headers=_replay_cors_headers())
+    except Exception:
+        logging.exception("Replay upload failed for match %s", match_id)
+        await asyncio.to_thread(shutil.rmtree, work_dir, True)
+        return web.json_response({"status": "error", "message": "Не удалось принять файл реплея."}, status=500, headers=_replay_cors_headers())
+
+
 async def _run_replay_parse(match_id: int) -> None:
     async with REPLAY_SEMAPHORE:
         REPLAY_JOBS[match_id] = {"status": "processing", "message": "Скачиваем и разбираем реплей Dota 2"}
@@ -528,8 +619,10 @@ async def start_web_server():
     app.router.add_get("/steam_login", handle_steam_login)
     app.router.add_get("/steam_callback", handle_steam_callback)
     app.router.add_post("/replay/{match_id}/parse", handle_replay_parse)
+    app.router.add_post("/replay/{match_id}/upload", handle_replay_upload)
     app.router.add_get("/replay/{match_id}", handle_replay_result)
     app.router.add_route("OPTIONS", "/replay/{match_id}/parse", handle_replay_options)
+    app.router.add_route("OPTIONS", "/replay/{match_id}/upload", handle_replay_options)
     app.router.add_route("OPTIONS", "/replay/{match_id}", handle_replay_options)
     app.router.add_post("/steam_exchange", handle_steam_exchange)
     app.router.add_route("OPTIONS", "/steam_exchange", handle_steam_exchange_options)
