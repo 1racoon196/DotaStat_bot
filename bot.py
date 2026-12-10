@@ -871,9 +871,165 @@ async def handle_steam_exchange_options(request: web.Request) -> web.Response:
     })
 
 
-async def start_web_server():
+
+# ================= ВЕБ-ПОДДЕРЖКА И АДМИН-ПАНЕЛЬ MINI APP =================
+SUPPORT_SUBMIT_LIMIT: Dict[int, float] = {}
+
+
+def _support_origin_ok(request: web.Request) -> bool:
+    return request.headers.get("Origin", "") == _webapp_origin()
+
+
+def _verify_telegram_webapp(request: web.Request) -> Optional[Dict[str, Any]]:
+    if not BOT_TOKEN:
+        return None
+    raw = request.headers.get("X-Telegram-Init-Data", "")
+    if not raw or len(raw) > 8192:
+        return None
+    from urllib.parse import parse_qsl
+    try:
+        pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True)
+        values = dict(pairs)
+        received_hash = values.pop("hash", "")
+        if not received_hash or len(values) != len(pairs) - 1:
+            return None
+        check_string = "\n".join(f"{key}={value}" for key, value in sorted(values.items()))
+        secret_key = __import__("hmac").new(b"WebAppData", BOT_TOKEN.encode(), __import__("hashlib").sha256).digest()
+        expected_hash = __import__("hmac").new(secret_key, check_string.encode(), __import__("hashlib").sha256).hexdigest()
+        if not __import__("hmac").compare_digest(expected_hash, received_hash):
+            return None
+        auth_date = int(values.get("auth_date", "0"))
+        if auth_date <= 0 or abs(time.time() - auth_date) > 86400:
+            return None
+        user = json.loads(values.get("user", "{}"))
+        if not isinstance(user, dict) or not isinstance(user.get("id"), int):
+            return None
+        return user
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _support_auth(request: web.Request, admin: bool = False):
+    if not _support_origin_ok(request):
+        return None, web.json_response({"error": "origin_not_allowed"}, status=403)
+    user = _verify_telegram_webapp(request)
+    if not user:
+        return None, web.json_response({"error": "telegram_auth_required"}, status=401)
+    if admin and user["id"] not in ADMIN_IDS:
+        return None, web.json_response({"error": "admin_only"}, status=403)
+    return user, None
+
+
+async def handle_support_create(request: web.Request) -> web.Response:
+    user, error = _support_auth(request)
+    if error:
+        return error
+    now = time.time()
+    if now - SUPPORT_SUBMIT_LIMIT.get(user["id"], 0) < 30:
+        return web.json_response({"error": "rate_limited", "message": "Подожди 30 секунд перед следующим обращением."}, status=429, headers=_replay_cors_headers())
+    try:
+        body = await request.json()
+        question = str(body.get("question", "")).strip()
+    except (ValueError, TypeError, AttributeError):
+        return web.json_response({"error": "invalid_request"}, status=400, headers=_replay_cors_headers())
+    if not question or len(question) > 3500:
+        return web.json_response({"error": "invalid_question", "message": "Напиши вопрос до 3500 символов."}, status=400, headers=_replay_cors_headers())
+    SUPPORT_SUBMIT_LIMIT[user["id"]] = now
+    display_name = " ".join(x for x in [user.get("first_name", ""), user.get("last_name", "")] if x).strip()
+    with support_db() as db:
+        cur = db.execute(
+            "INSERT INTO support_tickets(user_id, username, display_name, question) VALUES(?,?,?,?)",
+            (user["id"], user.get("username", ""), display_name, question)
+        )
+        ticket_id = cur.lastrowid
+    bot = request.app["bot"]
+    admin_text = (
+        f"🆕 <b>Новое обращение #{ticket_id}</b>\n"
+        f"От: {html.escape(display_name or 'Пользователь')} (@{html.escape(user.get('username') or 'нет username')})\n"
+        f"Telegram ID: <code>{user['id']}</code>\n\n{html.escape(question)}"
+    )
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"✉️ Ответить на #{ticket_id}", callback_data=f"support_answer:{ticket_id}")]
+    ])
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, admin_text, parse_mode="HTML", reply_markup=keyboard)
+        except Exception:
+            logging.exception("Could not notify support admin %s", admin_id)
+    return web.json_response({"ok": True, "ticket_id": ticket_id}, status=201, headers=_replay_cors_headers())
+
+
+async def handle_support_admin(request: web.Request) -> web.Response:
+    _, error = _support_auth(request, admin=True)
+    if error:
+        return error
+    with support_db() as db:
+        counts = {
+            "open": db.execute("SELECT COUNT(*) FROM support_tickets WHERE status='open'").fetchone()[0],
+            "answered": db.execute("SELECT COUNT(*) FROM support_tickets WHERE status='answered'").fetchone()[0],
+            "total": db.execute("SELECT COUNT(*) FROM support_tickets").fetchone()[0],
+        }
+        rows = db.execute(
+            "SELECT id, user_id, username, display_name, question, status, created_at, answered_at, answer "
+            "FROM support_tickets ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, id DESC LIMIT 200"
+        ).fetchall()
+    tickets = [dict(row) for row in rows]
+    return web.json_response({"counts": counts, "tickets": tickets}, headers=_replay_cors_headers())
+
+
+async def handle_support_admin_reply(request: web.Request) -> web.Response:
+    _, error = _support_auth(request, admin=True)
+    if error:
+        return error
+    try:
+        ticket_id = int(request.match_info.get("ticket_id", ""))
+        body = await request.json()
+        answer = str(body.get("answer", "")).strip()
+    except (ValueError, TypeError, AttributeError):
+        return web.json_response({"error": "invalid_request"}, status=400, headers=_replay_cors_headers())
+    if ticket_id <= 0 or not answer or len(answer) > 3500:
+        return web.json_response({"error": "invalid_answer"}, status=400, headers=_replay_cors_headers())
+    with support_db() as db:
+        ticket = db.execute("SELECT user_id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+        if not ticket:
+            return web.json_response({"error": "not_found"}, status=404, headers=_replay_cors_headers())
+        db.execute(
+            "UPDATE support_tickets SET status='answered', answer=?, answered_at=CURRENT_TIMESTAMP WHERE id=?",
+            (answer, ticket_id)
+        )
+    try:
+        await request.app["bot"].send_message(
+            ticket["user_id"],
+            f"💬 <b>Ответ специалиста по обращению #{ticket_id}</b>\n\n{html.escape(answer)}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        logging.exception("Support reply delivery failed for ticket %s", ticket_id)
+        return web.json_response({"error": "delivery_failed", "message": "Ответ сохранён, но бот не смог доставить его пользователю."}, status=502, headers=_replay_cors_headers())
+    return web.json_response({"ok": True, "ticket_id": ticket_id}, headers=_replay_cors_headers())
+
+
+async def handle_support_options(request: web.Request) -> web.Response:
+    if not _support_origin_ok(request):
+        return web.Response(status=403)
+    return web.Response(status=204, headers={
+        **_replay_cors_headers(),
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Telegram-Init-Data",
+        "Access-Control-Max-Age": "600",
+    })
+
+
+async def start_web_server(bot: Bot):
     app = web.Application()
+    app["bot"] = bot
     app.router.add_get("/", handle_health)
+    app.router.add_post("/support/ticket", handle_support_create)
+    app.router.add_get("/support/admin", handle_support_admin)
+    app.router.add_post("/support/admin/{ticket_id}/reply", handle_support_admin_reply)
+    app.router.add_route("OPTIONS", "/support/ticket", handle_support_options)
+    app.router.add_route("OPTIONS", "/support/admin", handle_support_options)
+    app.router.add_route("OPTIONS", "/support/admin/{ticket_id}/reply", handle_support_options)
     app.router.add_get("/steam_login", handle_steam_login)
     app.router.add_get("/steam_callback", handle_steam_callback)
     app.router.add_post("/replay/{match_id}/parse", handle_replay_parse)
@@ -897,7 +1053,7 @@ async def main():
     init_support_db()
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
-    await start_web_server()
+    await start_web_server(bot)
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
