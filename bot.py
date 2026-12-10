@@ -357,6 +357,13 @@ async def process_support_answer(message: Message, state: FSMContext, bot: Bot):
             await message.answer("Обращение уже закрыто или не найдено.")
             return
         db.execute("UPDATE support_tickets SET status='answered', answer=?, answered_at=CURRENT_TIMESTAMP WHERE id=?", (answer, ticket_id))
+    try:
+        await bot.send_message(
+            ticket["user_id"],
+            f"🔔 <b>Уведомление!</b> На ваше обращение #{ticket_id} поступил ответ специалиста.\n\n📩 Ответ доступен в приложении DotaStat → «Поддержка» → «Мои обращения». Сам ответ находится только в приложении."
+        )
+    except Exception:
+        logging.exception("Could not notify user that support ticket %s has been answered", ticket_id)
     await message.answer(f"✅ Ответ по обращению #{ticket_id} сохранён. Пользователь увидит его в приложении DotaStat.")
     await state.clear()
 
@@ -366,7 +373,7 @@ async def cmd_support_open(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
     with support_db() as db:
-        rows = db.execute("SELECT id, user_id, display_name, question, created_at FROM support_tickets WHERE status='open' ORDER BY id DESC LIMIT 20").fetchall()
+        rows = db.execute("SELECT id, user_id, display_name, question, created_at FROM support_tickets WHERE status IN ('open','reviewing') ORDER BY id DESC LIMIT 20").fetchall()
     if not rows:
         await message.answer("Открытых обращений нет.")
         return
