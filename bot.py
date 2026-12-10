@@ -298,7 +298,18 @@ def _serialize_replay_frames(demo_path: Path) -> Dict[str, Any]:
             continue
         row_count = len(frame)
         limit = 25000 if name == "positions" else 12000 if name in {"combat_log", "events"} else 5000
-        if row_count > limit:
+        if row_count > limit and name == "positions":
+            time_col = next((c for c in frame.columns if str(c).lower() in {"time", "tick", "t", "seconds", "game_time"}), None)
+            if time_col is not None:
+                unique_times = frame[time_col].dropna().drop_duplicates().sort_values()
+                step = max(1, (len(unique_times) * 10 + limit - 1) // limit)
+                keep_times = set(unique_times.iloc[::step].tolist())
+                frame = frame[frame[time_col].isin(keep_times)]
+            else:
+                step = (row_count + limit - 1) // limit
+                frame = frame.iloc[::step]
+            payload["sampling"][name] = {"original_rows": row_count, "returned_rows": len(frame), "sample_step": step, "preserves_player_rows_per_sample": time_col is not None}
+        elif row_count > limit:
             step = (row_count + limit - 1) // limit
             frame = frame.iloc[::step]
             payload["sampling"][name] = {"original_rows": row_count, "returned_rows": len(frame), "every_nth_row": step}
