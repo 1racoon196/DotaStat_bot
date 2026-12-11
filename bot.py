@@ -1122,7 +1122,7 @@ def _write_security_event(event: Dict[str, Any]) -> None:
             backup.unlink(missing_ok=True)
             log_path.replace(backup)
         with log_path.open("a", encoding="utf-8") as log_file:
-            log_file.write(json.dumps(event, ensure_ascii=False) + "\\n")
+            log_file.write(json.dumps(event, ensure_ascii=False) + "\n")
     except OSError:
         logging.exception("Could not persist security event")
 
