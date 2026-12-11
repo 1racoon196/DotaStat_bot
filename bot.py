@@ -1098,13 +1098,15 @@ _RATE_POLICIES = (
     ("/burst", 40, 10),             # защита от коротких всплесков
 )
 _ROUTE_RATE_POLICIES = (
-    ("/replay/", "POST", 8, 60),    # запуск разбора реплея
-    ("/replay/", "GET", 90, 60),    # получение статуса/результата
-    ("/support/", "ALL", 12, 60),   # обращения и админ API
-    ("/steam_login", "GET", 8, 600),
-    ("/steam_exchange", "POST", 12, 60),
+    ("/replay/", "/upload", "POST", 2, 300),  # не более 2 загрузок за 5 минут на IP
+    ("/replay/", "/parse", "POST", 6, 60),    # запуск разбора реплея
+    ("/replay/", "", "GET", 90, 60),          # получение статуса/результата
+    ("/support/", "", "ALL", 12, 60),         # обращения и админ API
+    ("/steam_login", "", "GET", 8, 600),
+    ("/steam_exchange", "", "POST", 12, 60),
 )
 _MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+_REPLAY_UPLOAD_SLOTS = asyncio.Semaphore(2)
 _MAX_API_BODY_BYTES = 64 * 1024
 
 
@@ -1167,9 +1169,9 @@ async def security_middleware(request: web.Request, handler):
             headers={"Retry-After": "10", "Cache-Control": "no-store"},
         )
 
-    for prefix, method, limit, window in _ROUTE_RATE_POLICIES:
-        if path.startswith(prefix) and (method == "ALL" or request.method == method):
-            if _rate_limit_exceeded(f"{ip}:{prefix}:{method}", limit, window, now):
+    for prefix, suffix, method, limit, window in _ROUTE_RATE_POLICIES:
+        if path.startswith(prefix) and path.endswith(suffix) and (method == "ALL" or request.method == method):
+            if _rate_limit_exceeded(f"{ip}:{prefix}:{suffix}:{method}", limit, window, now):
                 return web.json_response(
                     {"error": "rate_limited", "message": "Лимит запросов для этого действия исчерпан."},
                     status=429,
@@ -1177,7 +1179,21 @@ async def security_middleware(request: web.Request, handler):
                 )
             break
 
-    response = await handler(request)
+    upload_slot_acquired = False
+    if upload_route:
+        if _REPLAY_UPLOAD_SLOTS.locked():
+            return web.json_response(
+                {"error": "server_busy", "message": "Сервер уже принимает файлы реплеев. Попробуйте позже."},
+                status=503,
+                headers={"Retry-After": "30", "Cache-Control": "no-store"},
+            )
+        await _REPLAY_UPLOAD_SLOTS.acquire()
+        upload_slot_acquired = True
+    try:
+        response = await handler(request)
+    finally:
+        if upload_slot_acquired:
+            _REPLAY_UPLOAD_SLOTS.release()
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
