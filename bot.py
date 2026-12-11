@@ -10,6 +10,7 @@ import re
 import sqlite3
 import html
 from contextlib import contextmanager
+from collections import defaultdict, deque
 import secrets
 import time
 from urllib.parse import urlencode, urlsplit
@@ -608,8 +609,18 @@ def _download_and_parse_replay(match_id: int) -> Dict[str, Any]:
 
 
 def _decompress_uploaded_replay(source: Path, destination: Path) -> None:
+    # Защита от bz2-бомб: ограничиваем и сжатый, и распакованный размер.
+    max_output_bytes = 512 * 1024 * 1024
+    written = 0
     with bz2.open(source, "rb") as compressed, destination.open("wb") as output:
-        shutil.copyfileobj(compressed, output, length=1024 * 1024)
+        while True:
+            chunk = compressed.read(1024 * 1024)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > max_output_bytes:
+                raise ValueError("Распакованный реплей слишком большой (лимит 512 МБ).")
+            output.write(chunk)
 
 
 async def _run_uploaded_replay(match_id: int, demo_path: Path, work_dir: Path) -> None:
@@ -721,7 +732,7 @@ async def handle_replay_parse(request: web.Request) -> web.Response:
             raise ValueError
     except (TypeError, ValueError):
         return web.json_response({"error": "invalid_match_id"}, status=400, headers=_replay_cors_headers())
-    client_key = request.remote or "unknown"
+    client_key = _request_client_ip(request)
     now = time.time()
     if now - REPLAY_LAST_REQUEST.get(client_key, 0) < 10:
         return web.json_response({"status": "rate_limited", "message": "Подожди несколько секунд перед следующим запросом."}, status=429, headers=_replay_cors_headers())
@@ -1077,8 +1088,109 @@ async def handle_support_options(request: web.Request) -> web.Response:
     })
 
 
+# ================= БАЗОВАЯ ЗАЩИТА HTTP API =================
+# Ограничения действуют на каждый IP отдельно. На Render берём последний
+# адрес из X-Forwarded-For: его добавляет входной прокси Render.
+_RATE_BUCKETS = {}
+_RATE_BUCKETS_LAST_CLEAN = 0
+_RATE_POLICIES = (
+    ("/", 300, 60),                 # общий лимит: 300 запросов в минуту
+    ("/burst", 40, 10),             # защита от коротких всплесков
+)
+_ROUTE_RATE_POLICIES = (
+    ("/replay/", "POST", 8, 60),    # запуск разбора реплея
+    ("/replay/", "GET", 90, 60),    # получение статуса/результата
+    ("/support/", "ALL", 12, 60),   # обращения и админ API
+    ("/steam_login", "GET", 8, 600),
+    ("/steam_exchange", "POST", 12, 60),
+)
+_MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+_MAX_API_BODY_BYTES = 64 * 1024
+
+
+def _request_client_ip(request: web.Request) -> str:
+    if os.getenv("RENDER", "").lower() == "true":
+        forwarded = request.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            # Render добавляет адрес клиента последним в цепочку прокси.
+            candidate = forwarded.split(",")[-1].strip()
+            if candidate and len(candidate) <= 64:
+                return candidate
+    return request.remote or "unknown"
+
+
+def _rate_limit_exceeded(key: str, limit: int, window: int, now: float) -> bool:
+    global _RATE_BUCKETS_LAST_CLEAN
+    bucket = _RATE_BUCKETS.setdefault(key, deque())
+    cutoff = now - window
+    while bucket and bucket[0] <= cutoff:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        return True
+    bucket.append(now)
+
+    # Ограничиваем память при большом числе уникальных IP/ключей.
+    if now - _RATE_BUCKETS_LAST_CLEAN > 60:
+        _RATE_BUCKETS_LAST_CLEAN = now
+        for old_key, old_bucket in list(_RATE_BUCKETS.items()):
+            while old_bucket and old_bucket[0] <= now - 600:
+                old_bucket.popleft()
+            if not old_bucket:
+                _RATE_BUCKETS.pop(old_key, None)
+        if len(_RATE_BUCKETS) > 20000:
+            for old_key in list(_RATE_BUCKETS)[:len(_RATE_BUCKETS) - 20000]:
+                _RATE_BUCKETS.pop(old_key, None)
+    return False
+
+
+@web.middleware
+async def security_middleware(request: web.Request, handler):
+    if request.method == "OPTIONS":
+        return await handler(request)
+
+    ip = _request_client_ip(request)
+    now = time.monotonic()
+    path = request.path
+    upload_route = path.startswith("/replay/") and path.endswith("/upload")
+    max_body = _MAX_UPLOAD_BYTES if upload_route else _MAX_API_BODY_BYTES
+    if request.content_length is not None and request.content_length > max_body:
+        return web.json_response(
+            {"error": "request_too_large"},
+            status=413,
+            headers={"Connection": "close", "Cache-Control": "no-store"},
+        )
+
+    if _rate_limit_exceeded(f"{ip}:/", 300, 60, now) or _rate_limit_exceeded(f"{ip}:/burst", 40, 10, now):
+        return web.json_response(
+            {"error": "rate_limited", "message": "Слишком много запросов. Попробуйте позже."},
+            status=429,
+            headers={"Retry-After": "10", "Cache-Control": "no-store"},
+        )
+
+    for prefix, method, limit, window in _ROUTE_RATE_POLICIES:
+        if path.startswith(prefix) and (method == "ALL" or request.method == method):
+            if _rate_limit_exceeded(f"{ip}:{prefix}:{method}", limit, window, now):
+                return web.json_response(
+                    {"error": "rate_limited", "message": "Лимит запросов для этого действия исчерпан."},
+                    status=429,
+                    headers={"Retry-After": str(window), "Cache-Control": "no-store"},
+                )
+            break
+
+    response = await handler(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Cache-Control", "no-store")
+    response.headers.pop("Server", None)
+    return response
+
+
 async def start_web_server(bot: Bot):
-    app = web.Application()
+    app = web.Application(
+        middlewares=[security_middleware],
+        client_max_size=_MAX_UPLOAD_BYTES,
+    )
     app["bot"] = bot
     app.router.add_get("/", handle_health)
     app.router.add_post("/support/ticket", handle_support_create)
