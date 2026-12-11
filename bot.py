@@ -1104,6 +1104,65 @@ _ROUTE_RATE_POLICIES = (
 _MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 _REPLAY_UPLOAD_SLOTS = asyncio.Semaphore(2)
 _MAX_API_BODY_BYTES = 64 * 1024
+SECURITY_LOG_TOKEN = os.getenv("SECURITY_LOG_TOKEN", "")
+SECURITY_LOG_PATH = os.getenv(
+    "SECURITY_LOG_PATH",
+    "/var/data/security_events.jsonl" if os.path.isdir("/var/data") else "security_events.jsonl",
+)
+SECURITY_EVENTS = deque(maxlen=2000)
+
+
+def _write_security_event(event: Dict[str, Any]) -> None:
+    SECURITY_EVENTS.append(event)
+    try:
+        log_path = Path(SECURITY_LOG_PATH)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.exists() and log_path.stat().st_size > 5 * 1024 * 1024:
+            backup = log_path.with_suffix(log_path.suffix + ".1")
+            backup.unlink(missing_ok=True)
+            log_path.replace(backup)
+        with log_path.open("a", encoding="utf-8") as log_file:
+            log_file.write(json.dumps(event, ensure_ascii=False) + "\\n")
+    except OSError:
+        logging.exception("Could not persist security event")
+
+
+def _security_token_ok(request: web.Request) -> bool:
+    supplied = request.query.get("token", "") or request.headers.get("X-Security-Log-Token", "")
+    return bool(SECURITY_LOG_TOKEN) and secrets.compare_digest(supplied, SECURITY_LOG_TOKEN)
+
+
+async def handle_security_logs(request: web.Request) -> web.Response:
+    if not SECURITY_LOG_TOKEN:
+        return web.json_response({"error": "security_log_token_not_configured"}, status=503)
+    if not _security_token_ok(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        limit = min(500, max(1, int(request.query.get("limit", "200"))))
+    except ValueError:
+        limit = 200
+    return web.json_response({
+        "service": "DotaStat security log",
+        "events_in_memory": len(SECURITY_EVENTS),
+        "events": list(SECURITY_EVENTS)[-limit:],
+        "note": "Persistent JSONL log is stored on the Render disk; this endpoint shows recent in-process events.",
+    }, headers={"Cache-Control": "no-store"})
+
+
+async def handle_security_check(request: web.Request) -> web.Response:
+    if not SECURITY_LOG_TOKEN:
+        return web.json_response({"error": "security_log_token_not_configured"}, status=503)
+    if not _security_token_ok(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return web.json_response({
+        "ok": True,
+        "rate_limits_enabled": True,
+        "request_body_limit_bytes": _MAX_API_BODY_BYTES,
+        "replay_upload_limit_bytes": _MAX_UPLOAD_BYTES,
+        "replay_upload_slots": 2,
+        "logged_events": len(SECURITY_EVENTS),
+        "timestamp": int(time.time()),
+    }, headers={"Cache-Control": "no-store"})
 
 
 def _request_client_ip(request: web.Request) -> str:
@@ -1167,6 +1226,10 @@ async def security_middleware(request: web.Request, handler):
         )
 
     if _rate_limit_exceeded(f"{ip}:/", 300, 60, now) or _rate_limit_exceeded(f"{ip}:/burst", 40, 10, now):
+        _write_security_event({
+            "ts": int(time.time()), "event": "rate_limited", "ip": ip,
+            "method": request.method, "path": path, "status": 429,
+        })
         return web.json_response(
             {"error": "rate_limited", "message": "Слишком много запросов. Попробуйте позже."},
             status=429,
@@ -1176,6 +1239,10 @@ async def security_middleware(request: web.Request, handler):
     for prefix, suffix, method, limit, window in _ROUTE_RATE_POLICIES:
         if path.startswith(prefix) and path.endswith(suffix) and (method == "ALL" or request.method == method):
             if _rate_limit_exceeded(f"{ip}:{prefix}:{suffix}:{method}", limit, window, now):
+                _write_security_event({
+                    "ts": int(time.time()), "event": "route_rate_limited", "ip": ip,
+                    "method": request.method, "path": path, "status": 429,
+                })
                 return web.json_response(
                     {"error": "rate_limited", "message": "Лимит запросов для этого действия исчерпан."},
                     status=429,
@@ -1195,9 +1262,25 @@ async def security_middleware(request: web.Request, handler):
         upload_slot_acquired = True
     try:
         response = await handler(request)
+    except web.HTTPException as exc:
+        _write_security_event({
+            "ts": int(time.time()), "event": "http_exception", "ip": ip,
+            "method": request.method, "path": path, "status": exc.status,
+        })
+        raise
+    except Exception:
+        _write_security_event({
+            "ts": int(time.time()), "event": "server_error", "ip": ip,
+            "method": request.method, "path": path, "status": 500,
+        })
+        raise
     finally:
         if upload_slot_acquired:
             _REPLAY_UPLOAD_SLOTS.release()
+    _write_security_event({
+        "ts": int(time.time()), "event": "request", "ip": ip,
+        "method": request.method, "path": path, "status": response.status,
+    })
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
@@ -1213,6 +1296,8 @@ async def start_web_server(bot: Bot):
     )
     app["bot"] = bot
     app.router.add_get("/", handle_health)
+    app.router.add_get("/security/logs", handle_security_logs)
+    app.router.add_get("/security/check", handle_security_check)
     app.router.add_post("/support/ticket", handle_support_create)
     app.router.add_get("/support/my-tickets", handle_support_my_tickets)
     app.router.add_get("/support/admin", handle_support_admin)
