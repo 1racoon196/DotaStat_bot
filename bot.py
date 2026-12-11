@@ -298,7 +298,8 @@ async def process_support_question(message: Message, state: FSMContext, bot: Bot
         return
     if len(question) > 3500:
         await message.answer("Сообщение слишком длинное. Сократи вопрос до 3500 символов.")
-        return    user = message.from_user
+        return
+    user = message.from_user
     with support_db() as db:
         cur = db.execute(
             "INSERT INTO support_tickets(user_id, username, display_name, question) VALUES(?,?,?,?)",
