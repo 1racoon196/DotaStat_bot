@@ -1141,11 +1141,25 @@ async def handle_security_logs(request: web.Request) -> web.Response:
         limit = min(500, max(1, int(request.query.get("limit", "200"))))
     except ValueError:
         limit = 200
+    persisted_events = []
+    try:
+        log_path = Path(SECURITY_LOG_PATH)
+        if log_path.exists():
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+            for line in lines:
+                try:
+                    persisted_events.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        logging.exception("Could not read security log")
+    events = persisted_events or list(SECURITY_EVENTS)[-limit:]
     return web.json_response({
         "service": "DotaStat security log",
+        "events_count": len(events),
         "events_in_memory": len(SECURITY_EVENTS),
-        "events": list(SECURITY_EVENTS)[-limit:],
-        "note": "Persistent JSONL log is stored on the Render disk; this endpoint shows recent in-process events.",
+        "storage_path": SECURITY_LOG_PATH,
+        "events": events,
     }, headers={"Cache-Control": "no-store"})
 
 
