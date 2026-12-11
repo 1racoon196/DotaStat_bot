@@ -1129,7 +1129,8 @@ def _write_security_event(event: Dict[str, Any]) -> None:
 
 
 def _security_token_ok(request: web.Request) -> bool:
-    supplied = request.query.get("token", "") or request.headers.get("X-Security-Log-Token", "")
+    # Не принимаем секрет в URL: query string может попасть в историю браузера и access-логи.
+    supplied = request.headers.get("X-Security-Log-Token", "")
     return bool(SECURITY_LOG_TOKEN) and secrets.compare_digest(supplied, SECURITY_LOG_TOKEN)
 
 
