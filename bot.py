@@ -1093,10 +1093,6 @@ async def handle_support_options(request: web.Request) -> web.Response:
 # адрес из X-Forwarded-For: его добавляет входной прокси Render.
 _RATE_BUCKETS = {}
 _RATE_BUCKETS_LAST_CLEAN = 0
-_RATE_POLICIES = (
-    ("/", 300, 60),                 # общий лимит: 300 запросов в минуту
-    ("/burst", 40, 10),             # защита от коротких всплесков
-)
 _ROUTE_RATE_POLICIES = (
     ("/replay/", "/upload", "POST", 2, 300),  # не более 2 загрузок за 5 минут на IP
     ("/replay/", "/parse", "POST", 6, 60),    # запуск разбора реплея
@@ -1159,6 +1155,14 @@ async def security_middleware(request: web.Request, handler):
         return web.json_response(
             {"error": "request_too_large"},
             status=413,
+            headers={"Connection": "close", "Cache-Control": "no-store"},
+        )
+    # Для API JSON-запросов требуем Content-Length, чтобы нельзя было обойти
+    # ограничение размера тела через chunked transfer encoding.
+    if not upload_route and request.method in {"POST", "PUT", "PATCH"} and request.can_read_body and request.content_length is None:
+        return web.json_response(
+            {"error": "content_length_required"},
+            status=411,
             headers={"Connection": "close", "Cache-Control": "no-store"},
         )
 
