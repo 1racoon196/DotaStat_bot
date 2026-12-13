@@ -30,10 +30,12 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     telegram_id      BIGINT PRIMARY KEY REFERENCES users(telegram_id) ON DELETE CASCADE,
     steam_account_id BIGINT,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    auto_match_scanned_at TIMESTAMPTZ
 );
 ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS steam_account_id BIGINT;
 ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS auto_match_scanned_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS support_tickets (
     id           BIGSERIAL PRIMARY KEY,
@@ -270,7 +272,8 @@ async def list_linked_steam_users(limit: int = 50) -> List[Dict[str, Any]]:
                    WHERE r.telegram_id = p.telegram_id
                ) AS activity ON TRUE
                WHERE p.steam_account_id IS NOT NULL
-               ORDER BY COALESCE(activity.last_report_at, p.updated_at) ASC,
+               ORDER BY COALESCE(p.auto_match_scanned_at, TIMESTAMPTZ '1970-01-01 00:00:00+00') ASC,
+                        COALESCE(activity.last_report_at, p.updated_at) ASC,
                         p.telegram_id ASC
                LIMIT $1""",
             max(1, min(int(limit), 200)),
@@ -311,4 +314,14 @@ async def finish_user_match_report(telegram_id: int, match_id: int, status: str,
                SET status=$3, error=$4, updated_at=NOW()
                WHERE telegram_id=$1 AND match_id=$2""",
             int(telegram_id), int(match_id), status, (error or "")[:500] or None,
+        )
+
+
+async def mark_steam_user_scanned(telegram_id: int) -> None:
+    """Advance the scan cursor so inactive accounts do not starve later users."""
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE user_profiles SET auto_match_scanned_at=NOW() WHERE telegram_id=$1",
+            int(telegram_id),
         )
