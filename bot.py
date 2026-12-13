@@ -800,7 +800,7 @@ async def handle_dota_patch(request: web.Request) -> web.Response:
             if not isinstance(patch, dict):
                 continue
             version = str(patch.get("patch_number") or patch.get("patch_name") or "").strip()
-            if re.fullmatch(r"\\d+\\.\\d+[a-z]?", version, re.IGNORECASE):
+            if re.fullmatch(r"\d+\.\d+[a-z]?", version, re.IGNORECASE):
                 try:
                     stamp = int(patch.get("patch_timestamp") or 0)
                 except (TypeError, ValueError):
@@ -808,7 +808,7 @@ async def handle_dota_patch(request: web.Request) -> web.Response:
                 valid.append((stamp, version))
         if not valid:
             raise RuntimeError("Valve returned no valid patch versions")
-        stamp, version = max(valid, key=lambda item: (item[0], tuple(int(x) if x.isdigit() else x for x in re.split(r"(\\d+)", item[1]))))
+        stamp, version = max(valid, key=lambda item: (item[0], tuple(int(x) if x.isdigit() else x for x in re.split(r"(\d+)", item[1]))))
         return web.json_response(
             {"patch": version, "timestamp": stamp, "source": "Valve"},
             headers={**_replay_cors_headers(), "Access-Control-Allow-Methods": "GET, OPTIONS"},
