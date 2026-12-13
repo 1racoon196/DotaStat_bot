@@ -1,117 +1,187 @@
-"""PostgreSQL persistence for DotaStat. DATABASE_URL is supplied by Render."""
+"""
+DotaStat — PostgreSQL (asyncpg).
+
+Переменная окружения: DATABASE_URL (на Render подставляется автоматически из render.yaml).
+Если её нет — бот и Steam-вход продолжают работать, а функции БД отвечают «database_unavailable».
+"""
 import logging
 import os
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 import asyncpg
-from aiohttp import web
 
-log = logging.getLogger(__name__)
+_pool: Optional[asyncpg.Pool] = None
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
-    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+# Время отдаём строкой в том же формате, что раньше давал SQLite: 2026-12-13 20:55:01 (UTC)
+_TS = "'YYYY-MM-DD HH24:MI:SS'"
 
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS users (
     telegram_id BIGINT PRIMARY KEY,
-    steam_id BIGINT UNIQUE,
-    username VARCHAR(64) NOT NULL DEFAULT '',
-    first_name VARCHAR(128) NOT NULL DEFAULT '',
-    last_name VARCHAR(128) NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    username    TEXT,
+    first_name  TEXT,
+    last_name   TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE TABLE IF NOT EXISTS user_profiles (
-    telegram_id BIGINT PRIMARY KEY REFERENCES users(telegram_id) ON DELETE CASCADE,
-    preferred_rank VARCHAR(32),
-    settings JSONB NOT NULL DEFAULT '{}'::jsonb,
-    favorites JSONB NOT NULL DEFAULT '[]'::jsonb,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    telegram_id      BIGINT PRIMARY KEY REFERENCES users(telegram_id) ON DELETE CASCADE,
+    steam_account_id BIGINT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS steam_account_id BIGINT;
+ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
-CREATE TABLE IF NOT EXISTS subscriptions (
-    id BIGSERIAL PRIMARY KEY,
-    telegram_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
-    plan_code VARCHAR(32) NOT NULL DEFAULT 'pro',
-    status VARCHAR(24) NOT NULL DEFAULT 'inactive'
-        CHECK (status IN ('inactive', 'pending', 'active', 'expired', 'cancelled', 'refunded')),
-    starts_at TIMESTAMPTZ,
-    expires_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+CREATE TABLE IF NOT EXISTS support_tickets (
+    id           BIGSERIAL PRIMARY KEY,
+    user_id      BIGINT NOT NULL,
+    username     TEXT,
+    display_name TEXT,
+    question     TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','reviewing','answered')),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    reviewed_at  TIMESTAMPTZ,
+    answered_at  TIMESTAMPTZ,
+    answer       TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_subscriptions_user_status
-    ON subscriptions(telegram_id, status, expires_at DESC);
-
-CREATE TABLE IF NOT EXISTS payments (
-    id BIGSERIAL PRIMARY KEY,
-    telegram_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE RESTRICT,
-    provider VARCHAR(40) NOT NULL,
-    provider_payment_id VARCHAR(160),
-    amount_minor BIGINT NOT NULL CHECK (amount_minor >= 0),
-    currency VARCHAR(8) NOT NULL,
-    status VARCHAR(24) NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'paid', 'failed', 'cancelled', 'refunded')),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    paid_at TIMESTAMPTZ,
-    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-    UNIQUE(provider, provider_payment_id)
-);
-CREATE INDEX IF NOT EXISTS idx_payments_user_created
-    ON payments(telegram_id, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS user_activity (
-    id BIGSERIAL PRIMARY KEY,
-    telegram_id BIGINT REFERENCES users(telegram_id) ON DELETE SET NULL,
-    event_type VARCHAR(64) NOT NULL,
-    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_user_activity_user_created
-    ON user_activity(telegram_id, created_at DESC);
-
-INSERT INTO schema_migrations(version) VALUES (1) ON CONFLICT (version) DO NOTHING;
+CREATE INDEX IF NOT EXISTS idx_support_user   ON support_tickets (user_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_support_status ON support_tickets (status, id DESC);
 """
 
+_TICKET_COLS = (
+    "id, user_id, username, display_name, question, status, answer, "
+    f"to_char(created_at  AT TIME ZONE 'UTC', {_TS}) AS created_at, "
+    f"to_char(reviewed_at AT TIME ZONE 'UTC', {_TS}) AS reviewed_at, "
+    f"to_char(answered_at AT TIME ZONE 'UTC', {_TS}) AS answered_at"
+)
 
-def get_pool(app: web.Application) -> Optional[asyncpg.Pool]:
-    return app.get("db_pool")
+
+class DatabaseUnavailable(RuntimeError):
+    pass
 
 
-async def init_database(app: web.Application) -> None:
-    database_url = os.getenv("DATABASE_URL", "").strip()
-    if not database_url:
-        log.warning("DATABASE_URL is not configured; persistent account features are disabled.")
-        app["db_pool"] = None
+# ───────────── подключение (используется в app.on_startup / on_cleanup) ─────────────
+
+async def init_database(app=None) -> None:
+    global _pool
+    dsn = os.getenv("DATABASE_URL", "").strip()
+    if not dsn:
+        logging.warning("DATABASE_URL не задан — база данных отключена (аккаунты и поддержка не работают).")
         return
-
-    if database_url.startswith("postgres://"):
-        database_url = "postgresql://" + database_url[len("postgres://"):]
-    pool = await asyncpg.create_pool(
-        dsn=database_url,
-        min_size=1,
-        max_size=int(os.getenv("DB_POOL_MAX_SIZE", "5")),
-        command_timeout=20,
-        timeout=20,
-        server_settings={"application_name": "dotastat-backend"},
-    )
     try:
-        async with pool.acquire() as conn:
-            await conn.execute(SCHEMA_SQL)
-            await conn.fetchval("SELECT 1")
+        _pool = await asyncpg.create_pool(dsn, min_size=1, max_size=5, command_timeout=30)
+        async with _pool.acquire() as conn:
+            await conn.execute(SCHEMA)
+        if app is not None:
+            app["db_pool"] = _pool
+        logging.info("PostgreSQL подключён, таблицы готовы.")
     except Exception:
-        await pool.close()
-        raise
-
-    app["db_pool"] = pool
-    log.info("PostgreSQL connected; schema version 1 is ready.")
+        _pool = None
+        logging.exception("Не удалось подключиться к PostgreSQL")
 
 
-async def close_database(app: web.Application) -> None:
-    pool = app.get("db_pool")
-    if pool is not None:
-        await pool.close()
-        log.info("PostgreSQL connection pool closed.")
+async def close_database(app=None) -> None:
+    global _pool
+    if _pool is not None:
+        await _pool.close()
+        _pool = None
+
+
+def get_pool(app=None) -> Optional[asyncpg.Pool]:
+    return _pool
+
+
+def _need_pool() -> asyncpg.Pool:
+    if _pool is None:
+        raise DatabaseUnavailable("database_unavailable")
+    return _pool
+
+
+# ───────────────────────── Steam-привязка ─────────────────────────
+
+async def save_steam_account(telegram_id: int, account_id: int) -> None:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                "INSERT INTO users (telegram_id) VALUES ($1) ON CONFLICT (telegram_id) DO NOTHING", telegram_id)
+            await conn.execute(
+                """INSERT INTO user_profiles (telegram_id, steam_account_id) VALUES ($1, $2)
+                   ON CONFLICT (telegram_id) DO UPDATE SET steam_account_id = EXCLUDED.steam_account_id, updated_at = NOW()""",
+                telegram_id, account_id)
+
+
+async def get_steam_account(telegram_id: int) -> Optional[int]:
+    if _pool is None:
+        return None
+    async with _pool.acquire() as conn:
+        return await conn.fetchval("SELECT steam_account_id FROM user_profiles WHERE telegram_id = $1", telegram_id)
+
+
+# ───────────────────────── обращения в поддержку ─────────────────────────
+
+async def create_ticket(user_id: int, username: str, display_name: str, question: str) -> int:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            "INSERT INTO support_tickets (user_id, username, display_name, question) VALUES ($1,$2,$3,$4) RETURNING id",
+            user_id, username or "", display_name or "", question)
+
+
+async def get_ticket(ticket_id: int) -> Optional[Dict[str, Any]]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(f"SELECT {_TICKET_COLS} FROM support_tickets WHERE id = $1", ticket_id)
+    return dict(row) if row else None
+
+
+async def mark_reviewing(ticket_id: int) -> bool:
+    """open → reviewing. True, только если статус реально изменился."""
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        res = await conn.execute(
+            "UPDATE support_tickets SET status='reviewing', reviewed_at=NOW() WHERE id=$1 AND status='open'", ticket_id)
+    return res.endswith(" 1")
+
+
+async def answer_ticket(ticket_id: int, answer: str) -> bool:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        res = await conn.execute(
+            "UPDATE support_tickets SET status='answered', answer=$2, answered_at=NOW() WHERE id=$1", ticket_id, answer)
+    return res.endswith(" 1")
+
+
+async def user_tickets(user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT id, question, status, answer, "
+            f"to_char(created_at AT TIME ZONE 'UTC', {_TS}) AS created_at, "
+            f"to_char(reviewed_at AT TIME ZONE 'UTC', {_TS}) AS reviewed_at, "
+            f"to_char(answered_at AT TIME ZONE 'UTC', {_TS}) AS answered_at "
+            f"FROM support_tickets WHERE user_id=$1 ORDER BY id DESC LIMIT $2", user_id, limit)
+    return [dict(r) for r in rows]
+
+
+async def admin_overview(limit: int = 200) -> Dict[str, Any]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        counts = await conn.fetchrow(
+            "SELECT COUNT(*) FILTER (WHERE status IN ('open','reviewing')) AS open, "
+            "COUNT(*) FILTER (WHERE status='answered') AS answered, COUNT(*) AS total FROM support_tickets")
+        rows = await conn.fetch(
+            f"SELECT {_TICKET_COLS} FROM support_tickets "
+            f"ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, id DESC LIMIT $1", limit)
+    return {"counts": dict(counts), "tickets": [dict(r) for r in rows]}
+
+
+async def open_tickets(limit: int = 20) -> List[Dict[str, Any]]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT {_TICKET_COLS} FROM support_tickets WHERE status IN ('open','reviewing') ORDER BY id DESC LIMIT $1", limit)
+    return [dict(r) for r in rows]
