@@ -307,6 +307,7 @@ async def claim_user_match_report(telegram_id: int, steam_account_id: int, match
 
 
 async def finish_user_match_report(telegram_id: int, match_id: int, status: str, error: Optional[str] = None, report_payload: Optional[Dict[str, Any]] = None) -> None:
+    import json
     if status not in {"sent", "retry", "skipped"}:
         raise ValueError("Invalid automatic match report status")
     pool = _need_pool()
