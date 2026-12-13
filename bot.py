@@ -99,29 +99,6 @@ def format_duration(seconds: int) -> str:
     return f"{mins}:{secs:02d}"
 
 
-def analyze_match_mistakes(match: Dict[str, Any], hero_name: str) -> List[str]:
-    tips = []
-    def number(key: str) -> float:
-        try:
-            return float(match.get(key) or 0)
-        except (TypeError, ValueError):
-            return 0.0
-    duration_min = max(number("duration") / 60, 1)
-    deaths = number("deaths")
-    last_hits = number("last_hits")
-    gpm = number("gold_per_min")
-
-    if deaths / duration_min >= 0.28:
-        tips.append(f"• <b>Частые смерти ({deaths} за {int(duration_min)} мин):</b> проверь вижен и позиционку.")
-    if last_hits / duration_min < 4.5 and duration_min >= 20:
-        tips.append(f"• <b>Низкий темп фарма ({last_hits} CS):</b> стакай лес между пачками крипов.")
-    if gpm < 380 and duration_min >= 25:
-        tips.append(f"• <b>Мало золота ({gpm} GPM):</b> не пропускай свободные линии.")
-    if not tips:
-        tips.append(f"• На <b>{hero_name}</b> критичных просадок по цифрам нет — хорошая игра!")
-    return tips
-
-
 # ================= КЛАВИАТУРЫ =================
 def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     # Главное меню намеренно упрощено до трёх основных действий.
@@ -445,6 +422,63 @@ async def cb_my_matches(callback: CallbackQuery):
     )
 
 
+async def _send_replay_coach_report(message: Message, match_id: int, hero_id: int, hero_name: str) -> None:
+    try:
+        if match_id not in REPLAY_RESULTS:
+            await _run_replay_parse(match_id)
+        data = REPLAY_RESULTS.get(match_id) or {}
+        report = data.get("coach_report") or {}
+        players = report.get("players") or []
+        player = next((p for p in players if int(p.get("hero_id") or 0) == hero_id), None)
+        if not player:
+            await message.answer(
+                "Реплей удалось обработать, но парсер не смог надёжно сопоставить твоего героя с игроком. "
+                "Я не буду придумывать персональные выводы. Попробуй другой матч."
+            )
+            return
+
+        stats = player.get("stats") or {}
+        lines = [
+            f"📋 <b>Разбор реплея: {html.escape(hero_name)}</b>",
+            f"⚔️ K/D/A: <b>{stats.get('kills', 0)}/{stats.get('deaths', 0)}/{stats.get('assists', 0)}</b>",
+        ]
+        for label, key in (("GPM", "gpm"), ("XPM", "xpm"), ("Добивания", "last_hits"), ("Net worth", "net_worth")):
+            value = stats.get(key)
+            if value is not None:
+                lines.append(f"{label}: <b>{html.escape(str(round(float(value))))}</b>")
+        lines.append("")
+        insights = player.get("insights") or []
+        if insights:
+            lines.append("🔎 <b>Наблюдения по данным реплея</b>")
+            for insight in insights[:6]:
+                lines.append(f"\n<b>{html.escape(str(insight.get('title') or 'Наблюдение'))}</b>")
+                if insight.get("evidence"):
+                    evidence = ", ".join(
+                        f"{html.escape(str(k))}: {html.escape(str(v))}"
+                        for k, v in insight["evidence"].items() if v is not None
+                    )
+                    if evidence:
+                        lines.append(f"<i>Данные: {evidence}</i>")
+                if insight.get("explanation"):
+                    lines.append(html.escape(str(insight["explanation"])))
+                if insight.get("recommendation"):
+                    lines.append("👉 " + html.escape(str(insight["recommendation"])))
+        else:
+            lines.append("По этому игроку не найдено достаточно подтверждённых сигналов для персональных советов.")
+        evidence = report.get("evidence") or {}
+        lines.append(
+            f"\n<i>Источник: реплей .dem · игроков: {evidence.get('players', 0)} · "
+            f"драк: {evidence.get('fights', 0)} · объектов: {evidence.get('objectives', 0)}.</i>"
+        )
+        await message.answer("\n".join(lines), parse_mode="HTML")
+    except Exception:
+        logging.exception("Telegram replay coach failed for match %s", match_id)
+        await message.answer(
+            "Не удалось построить разбор этого матча. Возможно, Valve уже удалила реплей "
+            "или он недоступен для скачивания. Я не буду заменять его общими советами по KDA."
+        )
+
+
 @router.callback_query(F.data.startswith("match_"))
 async def cb_match_detail(callback: CallbackQuery):
     try:
@@ -457,30 +491,20 @@ async def cb_match_detail(callback: CallbackQuery):
     except (TypeError, ValueError, IndexError):
         await callback.answer("Не удалось распознать матч. Открой список матчей заново.", show_alert=True)
         return
-    acc_id = await _get_bound_account(callback.from_user.id)
-    if not acc_id:
-        await callback.answer("Привязка аккаунта потерялась после перезапуска. Привяжи ID заново.", show_alert=True)
+    if not await _get_bound_account(callback.from_user.id):
+        await callback.answer("Сначала привяжи Steam-аккаунт.", show_alert=True)
         return
-    await callback.answer("Анализируем игру...")
-
+    await callback.answer("Запускаем анализ настоящего реплея…")
     async with aiohttp.ClientSession() as session:
         heroes = await get_heroes_map(session)
-        matches = await fetch_json(session, f"{OPENDOTA_API}/players/{acc_id}/recentMatches")
-
-    match = next((m for m in (matches or []) if m.get("match_id") == match_id), None)
-    if not match:
-        await callback.message.answer("Не удалось загрузить детали матча.")
-        return
-
-    h_name = heroes.get(hero_id, {}).get("localized_name", "Герой")
-    tips = analyze_match_mistakes(match, h_name)
-    text = (
-        f"📋 <b>Разбор игры на {h_name}</b>\n"
-        f"⚔️ K/D/A: <b>{match['kills']}/{match['deaths']}/{match['assists']}</b> | "
-        f"CS: <b>{match['last_hits']}</b> | GPM: <b>{match['gold_per_min']}</b>\n\n"
-        "🔍 <b>На что обратить внимание:</b>\n" + "\n".join(tips)
+    hero_name = heroes.get(hero_id, {}).get("localized_name", "Герой")
+    status = await callback.message.answer(
+        f"🎬 Загружаю и анализирую реплей матча <code>{match_id}</code>. "
+        "Это может занять несколько минут. Если реплей недоступен, сообщу об этом без выдуманных советов."
     )
-    await callback.message.answer(text, parse_mode="HTML")
+    task = asyncio.create_task(_send_replay_coach_report(status, match_id, hero_id, hero_name))
+    REPLAY_TASKS.add(task)
+    task.add_done_callback(REPLAY_TASKS.discard)
 
 
 @router.callback_query(F.data == "meta_heroes")
