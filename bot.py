@@ -554,7 +554,7 @@ def _replay_cors_headers() -> Dict[str, str]:
 def _serialize_replay_frames(demo_path: Path) -> Dict[str, Any]:
     import gem
 
-    frames = gem.parse_to_dataframe(str(demo_path))
+    frames = gem.parse_to_dataframe(str(demo_path), include=["analysis"])
     payload: Dict[str, Any] = {"match_id": int(demo_path.stem), "tables": {}, "sampling": {}}
     for name, frame in frames.items():
         if not hasattr(frame, "to_json"):
