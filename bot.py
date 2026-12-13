@@ -781,6 +781,57 @@ async def handle_replay_options(request: web.Request) -> web.Response:
 
 
 # ================= ВЕБ-СЕРВЕР RENDER + STEAM OPENID АВТОРИЗАЦИЯ =================
+
+async def handle_dota_patch(request: web.Request) -> web.Response:
+    """Return the latest gameplay patch from Valve's feed (server-side, avoiding browser CORS)."""
+    if request.headers.get("Origin") and request.headers.get("Origin") != _webapp_origin():
+        return web.json_response({"error": "origin_not_allowed"}, status=403)
+    url = "https://www.dota2.com/datafeed/patchnoteslist?language=english"
+    timeout = aiohttp.ClientTimeout(total=12, connect=5)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, headers={"User-Agent": "DotaStat/1.0"}) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"Valve HTTP {response.status}")
+                payload = await response.json(content_type=None)
+        patches = payload.get("patches", []) if isinstance(payload, dict) else []
+        valid = []
+        for patch in patches if isinstance(patches, list) else []:
+            if not isinstance(patch, dict):
+                continue
+            version = str(patch.get("patch_number") or patch.get("patch_name") or "").strip()
+            if re.fullmatch(r"\\d+\\.\\d+[a-z]?", version, re.IGNORECASE):
+                try:
+                    stamp = int(patch.get("patch_timestamp") or 0)
+                except (TypeError, ValueError):
+                    stamp = 0
+                valid.append((stamp, version))
+        if not valid:
+            raise RuntimeError("Valve returned no valid patch versions")
+        stamp, version = max(valid, key=lambda item: (item[0], tuple(int(x) if x.isdigit() else x for x in re.split(r"(\\d+)", item[1]))))
+        return web.json_response(
+            {"patch": version, "timestamp": stamp, "source": "Valve"},
+            headers={**_replay_cors_headers(), "Access-Control-Allow-Methods": "GET, OPTIONS"},
+        )
+    except Exception as exc:
+        logging.exception("Could not fetch current Dota patch from Valve")
+        return web.json_response(
+            {"error": "patch_source_unavailable", "message": str(exc)[:200]},
+            status=502,
+            headers={**_replay_cors_headers(), "Access-Control-Allow-Methods": "GET, OPTIONS"},
+        )
+
+
+async def handle_dota_patch_options(request: web.Request) -> web.Response:
+    if not _support_origin_ok(request):
+        return web.Response(status=403)
+    return web.Response(status=204, headers={
+        **_replay_cors_headers(),
+        "Access-Control-Allow-Methods": "GET, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Max-Age": "600",
+    })
+
 async def handle_health(request: web.Request) -> web.Response:
     return web.Response(text="DotaStat bot & Steam Auth running")
 
@@ -1312,6 +1363,8 @@ async def start_web_server(bot: Bot):
     )
     app["bot"] = bot
     app.router.add_get("/", handle_health)
+    app.router.add_get("/dota/patch", handle_dota_patch)
+    app.router.add_route("OPTIONS", "/dota/patch", handle_dota_patch_options)
     app.router.add_get("/security/logs", handle_security_logs)
     app.router.add_get("/security/check", handle_security_check)
     app.router.add_post("/support/ticket", handle_support_create)
