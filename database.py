@@ -52,7 +52,7 @@ CREATE INDEX IF NOT EXISTS idx_support_status ON support_tickets (status, id DES
 
 CREATE TABLE IF NOT EXISTS match_analyses (
     match_id BIGINT PRIMARY KEY,
-    steam_account_id BIGINT NOT NULL,
+    steam_account_id BIGINT,
     telegram_id BIGINT,
     status TEXT NOT NULL DEFAULT 'ready',
     source TEXT NOT NULL DEFAULT 'opendota_replay',
@@ -201,7 +201,7 @@ async def open_tickets(limit: int = 20) -> List[Dict[str, Any]]:
 
 # ───────────────────────── результаты разбора матчей ─────────────────────────
 
-async def save_match_analysis(match_id: int, steam_account_id: int, payload: Dict[str, Any],
+async def save_match_analysis(match_id: int, steam_account_id: Optional[int], payload: Dict[str, Any],
                               telegram_id: Optional[int] = None) -> None:
     """Persist replay analysis so it survives Render restarts."""
     import json
@@ -219,7 +219,7 @@ async def save_match_analysis(match_id: int, steam_account_id: int, payload: Dic
                 payload = EXCLUDED.payload,
                 updated_at = NOW()
             """,
-            int(match_id), int(steam_account_id), telegram_id, encoded,
+            int(match_id), int(steam_account_id) if steam_account_id is not None else None, telegram_id, encoded,
         )
 
 
