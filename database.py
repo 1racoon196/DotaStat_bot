@@ -61,6 +61,20 @@ CREATE TABLE IF NOT EXISTS match_analyses (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_match_analyses_account ON match_analyses (steam_account_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_match_reports (
+    telegram_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    steam_account_id BIGINT NOT NULL,
+    match_id BIGINT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'processing'
+        CHECK (status IN ('processing','sent','retry','skipped')),
+    error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (telegram_id, match_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_match_reports_history
+    ON user_match_reports (telegram_id, created_at DESC);
 """
 
 _TICKET_COLS = (
@@ -240,3 +254,55 @@ async def get_match_analysis(match_id: int, steam_account_id: Optional[int] = No
         import json
         return json.loads(value)
     return dict(value) if not isinstance(value, dict) else value
+
+
+# ───────────────────────── automatic match watcher ─────────────────────────
+
+async def list_linked_steam_users(limit: int = 50) -> List[Dict[str, Any]]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT telegram_id, steam_account_id
+               FROM user_profiles
+               WHERE steam_account_id IS NOT NULL
+               ORDER BY updated_at ASC
+               LIMIT $1""",
+            max(1, min(int(limit), 200)),
+        )
+    return [dict(row) for row in rows]
+
+
+async def claim_user_match_report(telegram_id: int, steam_account_id: int, match_id: int) -> bool:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO user_match_reports
+                (telegram_id, steam_account_id, match_id, status, error)
+            VALUES ($1, $2, $3, 'processing', NULL)
+            ON CONFLICT (telegram_id, match_id) DO UPDATE SET
+                steam_account_id = EXCLUDED.steam_account_id,
+                status = 'processing',
+                error = NULL,
+                updated_at = NOW()
+            WHERE user_match_reports.status = 'retry'
+               OR (user_match_reports.status = 'processing'
+                   AND user_match_reports.updated_at < NOW() - INTERVAL '30 minutes')
+            RETURNING match_id
+            """,
+            int(telegram_id), int(steam_account_id), int(match_id),
+        )
+    return row is not None
+
+
+async def finish_user_match_report(telegram_id: int, match_id: int, status: str, error: Optional[str] = None) -> None:
+    if status not in {"sent", "retry", "skipped"}:
+        raise ValueError("Invalid automatic match report status")
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE user_match_reports
+               SET status=$3, error=$4, updated_at=NOW()
+               WHERE telegram_id=$1 AND match_id=$2""",
+            int(telegram_id), int(match_id), status, (error or "")[:500] or None,
+        )
