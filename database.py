@@ -262,10 +262,16 @@ async def list_linked_steam_users(limit: int = 50) -> List[Dict[str, Any]]:
     pool = _need_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """SELECT telegram_id, steam_account_id
-               FROM user_profiles
-               WHERE steam_account_id IS NOT NULL
-               ORDER BY updated_at ASC
+            """SELECT p.telegram_id, p.steam_account_id
+               FROM user_profiles AS p
+               LEFT JOIN LATERAL (
+                   SELECT MAX(r.updated_at) AS last_report_at
+                   FROM user_match_reports AS r
+                   WHERE r.telegram_id = p.telegram_id
+               ) AS activity ON TRUE
+               WHERE p.steam_account_id IS NOT NULL
+               ORDER BY COALESCE(activity.last_report_at, p.updated_at) ASC,
+                        p.telegram_id ASC
                LIMIT $1""",
             max(1, min(int(limit), 200)),
         )
