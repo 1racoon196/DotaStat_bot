@@ -30,10 +30,13 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     telegram_id      BIGINT PRIMARY KEY REFERENCES users(telegram_id) ON DELETE CASCADE,
     steam_account_id BIGINT,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    auto_match_scanned_at TIMESTAMPTZ
 );
 ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS steam_account_id BIGINT;
 ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS auto_match_scanned_at TIMESTAMPTZ;
+ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS auto_match_last_match_id BIGINT;
 
 CREATE TABLE IF NOT EXISTS support_tickets (
     id           BIGSERIAL PRIMARY KEY,
@@ -61,6 +64,22 @@ CREATE TABLE IF NOT EXISTS match_analyses (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_match_analyses_account ON match_analyses (steam_account_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_match_reports (
+    telegram_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    steam_account_id BIGINT NOT NULL,
+    match_id BIGINT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'processing'
+        CHECK (status IN ('processing','sent','retry','skipped')),
+    error TEXT,
+    report_payload JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (telegram_id, match_id)
+);
+ALTER TABLE user_match_reports ADD COLUMN IF NOT EXISTS report_payload JSONB;
+CREATE INDEX IF NOT EXISTS idx_user_match_reports_history
+    ON user_match_reports (telegram_id, created_at DESC);
 """
 
 _TICKET_COLS = (
@@ -122,7 +141,13 @@ async def save_steam_account(telegram_id: int, account_id: int) -> None:
                 "INSERT INTO users (telegram_id) VALUES ($1) ON CONFLICT (telegram_id) DO NOTHING", telegram_id)
             await conn.execute(
                 """INSERT INTO user_profiles (telegram_id, steam_account_id) VALUES ($1, $2)
-                   ON CONFLICT (telegram_id) DO UPDATE SET steam_account_id = EXCLUDED.steam_account_id, updated_at = NOW()""",
+                   ON CONFLICT (telegram_id) DO UPDATE SET
+                       auto_match_last_match_id = CASE
+                           WHEN user_profiles.steam_account_id IS DISTINCT FROM EXCLUDED.steam_account_id THEN NULL
+                           ELSE user_profiles.auto_match_last_match_id
+                       END,
+                       steam_account_id = EXCLUDED.steam_account_id,
+                       updated_at = NOW()""",
                 telegram_id, account_id)
 
 
@@ -240,3 +265,141 @@ async def get_match_analysis(match_id: int, steam_account_id: Optional[int] = No
         import json
         return json.loads(value)
     return dict(value) if not isinstance(value, dict) else value
+
+
+# ───────────────────────── automatic match watcher ─────────────────────────
+
+async def list_linked_steam_users(limit: int = 50) -> List[Dict[str, Any]]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT p.telegram_id, p.steam_account_id
+               FROM user_profiles AS p
+               LEFT JOIN LATERAL (
+                   SELECT MAX(r.updated_at) AS last_report_at
+                   FROM user_match_reports AS r
+                   WHERE r.telegram_id = p.telegram_id
+               ) AS activity ON TRUE
+               WHERE p.steam_account_id IS NOT NULL
+               ORDER BY COALESCE(p.auto_match_scanned_at, TIMESTAMPTZ '1970-01-01 00:00:00+00') ASC,
+                        COALESCE(activity.last_report_at, p.updated_at) ASC,
+                        p.telegram_id ASC
+               LIMIT $1""",
+            max(1, min(int(limit), 200)),
+        )
+    return [dict(row) for row in rows]
+
+
+async def get_user_match_report_status(telegram_id: int, match_id: int) -> Optional[str]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        value = await conn.fetchval(
+            "SELECT status FROM user_match_reports WHERE telegram_id=$1 AND match_id=$2",
+            int(telegram_id), int(match_id),
+        )
+    return str(value) if value is not None else None
+
+
+async def claim_user_match_report(telegram_id: int, steam_account_id: int, match_id: int) -> bool:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO user_match_reports
+                (telegram_id, steam_account_id, match_id, status, error)
+            VALUES ($1, $2, $3, 'processing', NULL)
+            ON CONFLICT (telegram_id, match_id) DO UPDATE SET
+                steam_account_id = EXCLUDED.steam_account_id,
+                status = 'processing',
+                error = NULL,
+                updated_at = NOW()
+            WHERE user_match_reports.status = 'retry'
+               OR (user_match_reports.status = 'processing'
+                   AND user_match_reports.updated_at < NOW() - INTERVAL '30 minutes')
+            RETURNING match_id
+            """,
+            int(telegram_id), int(steam_account_id), int(match_id),
+        )
+    return row is not None
+
+
+async def finish_user_match_report(telegram_id: int, match_id: int, status: str, error: Optional[str] = None, report_payload: Optional[Dict[str, Any]] = None) -> None:
+    import json
+    if status not in {"sent", "retry", "skipped"}:
+        raise ValueError("Invalid automatic match report status")
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE user_match_reports
+               SET status=$3, error=$4,
+                   report_payload=COALESCE($5::jsonb, report_payload), updated_at=NOW()
+               WHERE telegram_id=$1 AND match_id=$2""",
+            int(telegram_id), int(match_id), status, (error or "")[:500] or None,
+            json.dumps(report_payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) if report_payload is not None else None,
+        )
+
+
+async def mark_steam_user_scanned(telegram_id: int) -> None:
+    """Advance the scan cursor so inactive accounts do not starve later users."""
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE user_profiles SET auto_match_scanned_at=NOW() WHERE telegram_id=$1",
+            int(telegram_id),
+        )
+
+
+async def get_auto_match_last_match_id(telegram_id: int) -> Optional[int]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        value = await conn.fetchval(
+            "SELECT auto_match_last_match_id FROM user_profiles WHERE telegram_id=$1",
+            int(telegram_id),
+        )
+    return int(value) if value is not None else None
+
+
+async def set_auto_match_baseline(telegram_id: int, match_id: int) -> bool:
+    """Set the first-seen match as baseline; don't backfill old games on initial rollout."""
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        value = await conn.fetchval(
+            """UPDATE user_profiles SET auto_match_last_match_id=$2
+               WHERE telegram_id=$1 AND auto_match_last_match_id IS NULL
+               RETURNING auto_match_last_match_id""",
+            int(telegram_id), int(match_id),
+        )
+    return value is not None
+
+
+async def advance_auto_match_last_match_id(telegram_id: int, match_id: int) -> None:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE user_profiles
+               SET auto_match_last_match_id=GREATEST(COALESCE(auto_match_last_match_id, 0), $2)
+               WHERE telegram_id=$1""",
+            int(telegram_id), int(match_id),
+        )
+
+
+async def get_user_match_reports(telegram_id: int, limit: int = 30) -> List[Dict[str, Any]]:
+    """Return only personalized reports claimed for this Telegram account."""
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT match_id, status, report_payload,
+                      to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
+               FROM user_match_reports
+               WHERE telegram_id=$1 AND status='sent' AND report_payload IS NOT NULL
+               ORDER BY created_at DESC LIMIT $2""",
+            int(telegram_id), max(1, min(int(limit), 50)),
+        )
+    result = []
+    for row in rows:
+        payload = row["report_payload"]
+        if isinstance(payload, str):
+            import json
+            payload = json.loads(payload)
+        result.append({"match_id": int(row["match_id"]), "created_at": row["created_at"], "player": payload})
+    return result

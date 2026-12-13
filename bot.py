@@ -37,6 +37,8 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "https://1racoon196" + ".github" + ".io/Dot
 # Versioned launch URL bypasses Telegram WebView cache after frontend releases.
 WEBAPP_LAUNCH_URL = WEBAPP_URL + ("&" if "?" in WEBAPP_URL else "?") + "v=20261213-1"
 OPENDOTA_API = "https://api." + "opendota" + ".com/api"
+AUTO_MATCH_POLL_SECONDS = max(120, int(os.getenv("AUTO_MATCH_POLL_SECONDS", "300")))
+AUTO_MATCH_SCAN_LIMIT = max(1, min(100, int(os.getenv("AUTO_MATCH_SCAN_LIMIT", "50"))))
 PORT = int(os.getenv("PORT", "8080"))
 AUTH_BASE_URL = os.getenv("AUTH_BASE_URL", "https://dotastat-bot.onrender.com").rstrip("/")
 ADMIN_IDS = {883461578} | {int(value) for value in os.getenv("ADMIN_IDS", "").replace(";", ",").split(",") if value.strip().isdigit()}
@@ -1270,6 +1272,20 @@ async def handle_support_create(request: web.Request) -> web.Response:
 
 
 
+async def handle_coach_history(request: web.Request) -> web.Response:
+    user, error = _support_auth(request)
+    if error:
+        return error
+    try:
+        limit = min(50, max(1, int(request.query.get("limit", "30"))))
+        reports = await dbm.get_user_match_reports(user["id"], limit)
+    except ValueError:
+        return web.json_response({"error": "invalid_limit"}, status=400, headers=_replay_cors_headers())
+    except DatabaseUnavailable:
+        return _db_down()
+    return web.json_response({"reports": reports}, headers=_replay_cors_headers())
+
+
 async def handle_support_my_tickets(request: web.Request) -> web.Response:
     user, error = _support_auth(request)
     if error:
@@ -1634,11 +1650,13 @@ async def start_web_server(bot: Bot):
     app.router.add_get("/security/check", handle_security_check)
     app.router.add_post("/support/ticket", handle_support_create)
     app.router.add_get("/support/my-tickets", handle_support_my_tickets)
+    app.router.add_get("/coach/history", handle_coach_history)
     app.router.add_get("/support/admin", handle_support_admin)
     app.router.add_post("/support/admin/{ticket_id}/review", handle_support_admin_review)
     app.router.add_post("/support/admin/{ticket_id}/reply", handle_support_admin_reply)
     app.router.add_route("OPTIONS", "/support/ticket", handle_support_options)
     app.router.add_route("OPTIONS", "/support/my-tickets", handle_support_options)
+    app.router.add_route("OPTIONS", "/coach/history", handle_support_options)
     app.router.add_route("OPTIONS", "/support/admin", handle_support_options)
     app.router.add_route("OPTIONS", "/support/admin/{ticket_id}/review", handle_support_options)
     app.router.add_route("OPTIONS", "/support/admin/{ticket_id}/reply", handle_support_options)
@@ -1659,6 +1677,208 @@ async def start_web_server(bot: Bot):
     await site.start()
 
 
+
+
+async def _send_automatic_match_report(bot: Bot, telegram_id: int, match_id: int, player: Dict[str, Any]) -> None:
+    stats = player.get("stats") or {}
+    hero = html.escape(str(player.get("hero") or "Твой герой"))
+    lines = [
+        f"🎯 <b>Новый разбор DotaStat · {hero}</b>",
+        f"Матч <code>{match_id}</code>",
+        f"⚔️ K/D/A: <b>{stats.get('kills', 0)}/{stats.get('deaths', 0)}/{stats.get('assists', 0)}</b>",
+    ]
+    for label, key in (("GPM", "gpm"), ("XPM", "xpm"), ("Добивания", "last_hits"), ("Net worth", "net_worth")):
+        value = stats.get(key)
+        if value is not None:
+            try:
+                lines.append(f"{label}: <b>{round(float(value))}</b>")
+            except (TypeError, ValueError):
+                continue
+    insights = player.get("insights") or []
+    if insights:
+        lines.append("\n<b>Что заметил тренер</b>")
+        for insight in insights[:4]:
+            title = html.escape(str(insight.get("title") or "Наблюдение"))
+            explanation = html.escape(str(insight.get("explanation") or ""))
+            recommendation = html.escape(str(insight.get("recommendation") or ""))
+            lines.append(f"\n<b>{title}</b>")
+            if explanation:
+                lines.append(explanation)
+            if recommendation:
+                lines.append("👉 " + recommendation)
+    else:
+        lines.append("\nПо доступным данным пока недостаточно подтверждённых сигналов для персональных советов.")
+    lines.append("\n<i>Выводы основаны на обработанном реплее. История отчётов доступна в Mini App → «Мои игры» → «История разборов».</i>")
+    await bot.send_message(telegram_id, "\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
+
+
+def _compact_coach_history_player(player: Dict[str, Any]) -> Dict[str, Any]:
+    """Persist only the fields used by the Mini App history; keep JSON small and finite."""
+    source_stats = player.get("stats") if isinstance(player.get("stats"), dict) else {}
+    stats = {}
+    for key in ("kills", "deaths", "assists", "gpm", "xpm", "last_hits", "net_worth"):
+        value = source_stats.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if isinstance(value, float) and (value != value or abs(value) == float("inf")):
+                value = None
+        elif value is not None:
+            value = str(value)[:40]
+        stats[key] = value
+    insights = []
+    for item in (player.get("insights") or [])[:4]:
+        if not isinstance(item, dict):
+            continue
+        insights.append({
+            "type": str(item.get("type") or "")[:40],
+            "severity": str(item.get("severity") or "")[:20],
+            "title": str(item.get("title") or "")[:180],
+            "explanation": str(item.get("explanation") or "")[:700],
+            "recommendation": str(item.get("recommendation") or "")[:700],
+        })
+    return {
+        "hero": str(player.get("hero") or "Неизвестный герой")[:100],
+        "stats": stats,
+        "insights": insights,
+    }
+
+
+async def _automatic_match_watcher(bot: Bot) -> None:
+    """Bounded watcher: baseline existing games, then parse one new match per cycle."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            users = await dbm.list_linked_steam_users(AUTO_MATCH_SCAN_LIMIT)
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                stop_cycle = False
+                for linked in users:
+                    telegram_id = int(linked["telegram_id"])
+                    account_id = int(linked["steam_account_id"])
+                    matches = await fetch_json(session, f"{OPENDOTA_API}/players/{account_id}/recentMatches")
+                    try:
+                        await dbm.mark_steam_user_scanned(telegram_id)
+                    except Exception:
+                        logging.exception("Could not advance automatic match scan cursor for %s", telegram_id)
+                    if not isinstance(matches, list) or not matches:
+                        await asyncio.sleep(0.25)
+                        continue
+
+                    last_seen = await dbm.get_auto_match_last_match_id(telegram_id)
+                    if last_seen is None:
+                        # First run is a baseline only: don't unexpectedly parse old matches
+                        # or consume replay resources for a user's historical games.
+                        existing_ids = []
+                        for item in matches:
+                            try:
+                                candidate_id = int(item.get("match_id") or 0)
+                                if candidate_id > 0:
+                                    existing_ids.append(candidate_id)
+                            except (AttributeError, TypeError, ValueError):
+                                continue
+                        if existing_ids:
+                            await dbm.set_auto_match_baseline(telegram_id, max(existing_ids))
+                            logging.info("Automatic coach baseline set: user=%s latest_match=%s",
+                                         telegram_id, max(existing_ids))
+                        await asyncio.sleep(0.25)
+                        continue
+
+                    # OpenDota returns newest-first. Process the oldest unseen match first,
+                    # so advancing the watermark cannot skip games when several arrive at once.
+                    unseen = []
+                    for item in matches:
+                        try:
+                            candidate_id = int(item.get("match_id") or 0)
+                        except (AttributeError, TypeError, ValueError):
+                            continue
+                        if candidate_id > last_seen:
+                            unseen.append((candidate_id, item))
+                    unseen.sort(key=lambda pair: pair[0])
+                    if not unseen:
+                        await asyncio.sleep(0.25)
+                        continue
+
+                    match_id, candidate = unseen[0]
+                    try:
+                        hero_id = int(candidate.get("hero_id") or 0)
+                        duration = int(candidate.get("duration") or 0)
+                        player_slot = int(candidate.get("player_slot"))
+                    except (TypeError, ValueError):
+                        # Malformed records are not analyzed; move past this record.
+                        await dbm.advance_auto_match_last_match_id(telegram_id, match_id)
+                        continue
+                    if hero_id <= 0 or duration <= 0:
+                        await dbm.advance_auto_match_last_match_id(telegram_id, match_id)
+                        continue
+
+                    if not await dbm.claim_user_match_report(telegram_id, account_id, match_id):
+                        status = await dbm.get_user_match_report_status(telegram_id, match_id)
+                        if status in {"sent", "skipped"}:
+                            await dbm.advance_auto_match_last_match_id(telegram_id, match_id)
+                            continue
+                        # A fresh processing claim may belong to a previous live worker.
+                        # Leave the watermark untouched; the next scan can retry safely.
+                        stop_cycle = True
+                        break
+
+                    logging.info("Automatic Dota match detected: user=%s account=%s match=%s",
+                                 telegram_id, account_id, match_id)
+                    try:
+                        await _run_replay_parse(match_id)
+                        job = REPLAY_JOBS.get(match_id) or {}
+                        if job.get("status") != "ready":
+                            await dbm.finish_user_match_report(
+                                telegram_id, match_id, "retry",
+                                str(job.get("message") or "Replay is not available yet"),
+                            )
+                            stop_cycle = True
+                            break
+
+                        data = REPLAY_RESULTS.get(match_id) or {}
+                        players = ((data.get("coach_report") or {}).get("players") or [])
+                        player = next(
+                            (p for p in players if str(p.get("account_id") or "") == str(account_id)),
+                            None,
+                        )
+                        if player is None:
+                            player = next(
+                                (p for p in players if str(p.get("player_id") or "") == str(player_slot)),
+                                None,
+                            )
+                        if player is None:
+                            await dbm.finish_user_match_report(
+                                telegram_id, match_id, "skipped",
+                                "Не удалось однозначно сопоставить account_id или player_slot",
+                            )
+                            await dbm.advance_auto_match_last_match_id(telegram_id, match_id)
+                            try:
+                                await bot.send_message(
+                                    telegram_id,
+                                    f"Матч <code>{match_id}</code> разобран, но игрок не сопоставлен надёжно. Персональный отчёт не отправлен.",
+                                    parse_mode="HTML",
+                                )
+                            except Exception:
+                                logging.exception("Could not send automatic match mapping notice")
+                        else:
+                            await _send_automatic_match_report(bot, telegram_id, match_id, player)
+                            await dbm.finish_user_match_report(
+                                telegram_id, match_id, "sent",
+                                report_payload=_compact_coach_history_player(player),
+                            )
+                            await dbm.advance_auto_match_last_match_id(telegram_id, match_id)
+                    except Exception as exc:
+                        logging.exception("Automatic match analysis failed for %s", match_id)
+                        await dbm.finish_user_match_report(telegram_id, match_id, "retry", str(exc))
+                    stop_cycle = True
+                    break
+
+                if stop_cycle:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.exception("Automatic match watcher cycle failed")
+        await asyncio.sleep(AUTO_MATCH_POLL_SECONDS)
+
+
 async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
@@ -1667,7 +1887,15 @@ async def main():
     dp.include_router(router)
     await start_web_server(bot)
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    watcher_task = asyncio.create_task(_automatic_match_watcher(bot), name="automatic-match-watcher")
+    try:
+        await dp.start_polling(bot)
+    finally:
+        watcher_task.cancel()
+        try:
+            await watcher_task
+        except asyncio.CancelledError:
+            pass
 
 
 if __name__ == "__main__":
