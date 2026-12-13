@@ -17,6 +17,7 @@ from urllib.parse import urlencode, urlsplit
 from typing import Any, Dict, List, Optional
 
 import aiohttp
+from database import init_database, close_database, get_pool
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
@@ -1379,13 +1380,58 @@ async def security_middleware(request: web.Request, handler):
     return response
 
 
+
+
+async def handle_account_me(request: web.Request) -> web.Response:
+    user, error = _support_auth(request)
+    if error:
+        return error
+    pool = get_pool(request.app)
+    if pool is None:
+        return web.json_response({"error": "database_unavailable"}, status=503, headers=_replay_cors_headers())
+    first_name = str(user.get("first_name") or "")[:128]
+    last_name = str(user.get("last_name") or "")[:128]
+    username = str(user.get("username") or "")[:64]
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO users (telegram_id, username, first_name, last_name)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (telegram_id) DO UPDATE SET
+                username = EXCLUDED.username,
+                first_name = EXCLUDED.first_name,
+                last_name = EXCLUDED.last_name,
+                updated_at = NOW()
+            RETURNING telegram_id, username, first_name, last_name, created_at
+            """,
+            int(user["id"]), username, first_name, last_name,
+        )
+        await conn.execute(
+            "INSERT INTO user_profiles (telegram_id) VALUES ($1) ON CONFLICT (telegram_id) DO NOTHING",
+            int(user["id"]),
+        )
+    return web.json_response({
+        "user": {
+            "telegram_id": row["telegram_id"],
+            "username": row["username"],
+            "first_name": row["first_name"],
+            "last_name": row["last_name"],
+            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        }
+    }, headers=_replay_cors_headers())
+
+
 async def start_web_server(bot: Bot):
     app = web.Application(
         middlewares=[security_middleware],
         client_max_size=_MAX_UPLOAD_BYTES,
     )
     app["bot"] = bot
+    app.on_startup.append(init_database)
+    app.on_cleanup.append(close_database)
     app.router.add_get("/", handle_health)
+    app.router.add_get("/account/me", handle_account_me)
+    app.router.add_route("OPTIONS", "/account/me", handle_support_options)
     app.router.add_get("/dota/patch", handle_dota_patch)
     app.router.add_route("OPTIONS", "/dota/patch", handle_dota_patch_options)
     app.router.add_get("/security/logs", handle_security_logs)
