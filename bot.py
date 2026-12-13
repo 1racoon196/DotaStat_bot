@@ -1272,6 +1272,20 @@ async def handle_support_create(request: web.Request) -> web.Response:
 
 
 
+async def handle_coach_history(request: web.Request) -> web.Response:
+    user, error = _support_auth(request)
+    if error:
+        return error
+    try:
+        limit = min(50, max(1, int(request.query.get("limit", "30"))))
+        reports = await dbm.get_user_match_reports(user["id"], limit)
+    except ValueError:
+        return web.json_response({"error": "invalid_limit"}, status=400, headers=_replay_cors_headers())
+    except DatabaseUnavailable:
+        return _db_down()
+    return web.json_response({"reports": reports}, headers=_replay_cors_headers())
+
+
 async def handle_support_my_tickets(request: web.Request) -> web.Response:
     user, error = _support_auth(request)
     if error:
@@ -1636,11 +1650,13 @@ async def start_web_server(bot: Bot):
     app.router.add_get("/security/check", handle_security_check)
     app.router.add_post("/support/ticket", handle_support_create)
     app.router.add_get("/support/my-tickets", handle_support_my_tickets)
+    app.router.add_get("/coach/history", handle_coach_history)
     app.router.add_get("/support/admin", handle_support_admin)
     app.router.add_post("/support/admin/{ticket_id}/review", handle_support_admin_review)
     app.router.add_post("/support/admin/{ticket_id}/reply", handle_support_admin_reply)
     app.router.add_route("OPTIONS", "/support/ticket", handle_support_options)
     app.router.add_route("OPTIONS", "/support/my-tickets", handle_support_options)
+    app.router.add_route("OPTIONS", "/coach/history", handle_support_options)
     app.router.add_route("OPTIONS", "/support/admin", handle_support_options)
     app.router.add_route("OPTIONS", "/support/admin/{ticket_id}/review", handle_support_options)
     app.router.add_route("OPTIONS", "/support/admin/{ticket_id}/reply", handle_support_options)
@@ -1774,7 +1790,7 @@ async def _automatic_match_watcher(bot: Bot) -> None:
                                 break
 
                             await _send_automatic_match_report(bot, telegram_id, match_id, player)
-                            await dbm.finish_user_match_report(telegram_id, match_id, "sent")
+                            await dbm.finish_user_match_report(telegram_id, match_id, "sent", report_payload=player)
                         except Exception as exc:
                             logging.exception("Automatic match analysis failed for %s", match_id)
                             await dbm.finish_user_match_report(telegram_id, match_id, "retry", str(exc))
