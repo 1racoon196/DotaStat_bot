@@ -798,10 +798,32 @@ async def handle_stratz_playback(request: web.Request) -> web.Response:
                 json={"query": query, "variables": {"matchId": str(match_id), "steamAccountId": None}},
                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json", "User-Agent": "DotaStat/1.0"}
             ) as response:
-                body = await response.json(content_type=None)
                 if response.status != 200:
                     logging.warning("STRATZ playback HTTP %s for match %s", response.status, match_id)
                     return web.json_response({"status": "provider_error", "message": "STRATZ API returned HTTP " + str(response.status)}, status=502, headers=_replay_cors_headers())
+
+                # Bound the decompressed upstream payload before JSON decoding. A single
+                # unusually large replay must not consume the Render instance's RAM.
+                max_response_bytes = 32 * 1024 * 1024
+                raw_body = await response.content.read(max_response_bytes + 1)
+                if len(raw_body) > max_response_bytes:
+                    logging.warning("STRATZ playback response exceeded %s bytes for match %s", max_response_bytes, match_id)
+                    return web.json_response(
+                        {"status": "provider_error", "message": "STRATZ вернул слишком большой объём данных для обработки."},
+                        status=502,
+                        headers=_replay_cors_headers(),
+                    )
+                try:
+                    body = json.loads(raw_body)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    logging.warning("STRATZ playback returned invalid JSON for match %s", match_id)
+                    return web.json_response(
+                        {"status": "provider_error", "message": "STRATZ вернул некорректный ответ."},
+                        status=502,
+                        headers=_replay_cors_headers(),
+                    )
+                finally:
+                    del raw_body
     except Exception:
         logging.exception("STRATZ playback request failed for match %s", match_id)
         return web.json_response({"status": "provider_error", "message": "STRATZ playback request failed."}, status=502, headers=_replay_cors_headers())
