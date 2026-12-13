@@ -1708,6 +1708,10 @@ async def _automatic_match_watcher(bot: Bot) -> None:
                     telegram_id = int(linked["telegram_id"])
                     account_id = int(linked["steam_account_id"])
                     matches = await fetch_json(session, f"{OPENDOTA_API}/players/{account_id}/recentMatches")
+                    try:
+                        await dbm.mark_steam_user_scanned(telegram_id)
+                    except Exception:
+                        logging.exception("Could not advance automatic match scan cursor for %s", telegram_id)
                     if not isinstance(matches, list) or not matches:
                         await asyncio.sleep(0.25)
                         continue
