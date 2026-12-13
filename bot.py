@@ -783,14 +783,35 @@ async def handle_replay_options(request: web.Request) -> web.Response:
 # ================= ВЕБ-СЕРВЕР RENDER + STEAM OPENID АВТОРИЗАЦИЯ =================
 
 async def handle_dota_patch(request: web.Request) -> web.Response:
-    """Return the latest gameplay patch from Valve's feed (server-side, avoiding browser CORS)."""
+    """Resolve the latest gameplay patch from Steam news, then Valve's patch feed."""
     if request.headers.get("Origin") and request.headers.get("Origin") != _webapp_origin():
         return web.json_response({"error": "origin_not_allowed"}, status=403)
-    url = "https://www.dota2.com/datafeed/patchnoteslist?language=english"
     timeout = aiohttp.ClientTimeout(total=12, connect=5)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, headers={"User-Agent": "DotaStat/1.0"}) as response:
+            # Steam's official Dota 2 news feed preserves suffixes such as 7.42a in announcement titles.
+            steam_url = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=570&count=100&maxlength=0"
+            async with session.get(steam_url) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"Steam news HTTP {response.status}")
+                steam_payload = await response.json(content_type=None)
+            news = steam_payload.get("appnews", {}).get("newsitems", [])
+            announcements = []
+            for item in news if isinstance(news, list) else []:
+                title = str(item.get("title") or "")
+                match = re.search(r"\b(7\.\d+[a-z]?)\b", title, re.IGNORECASE)
+                if match and "patch" in title.lower():
+                    announcements.append((int(item.get("date") or 0), match.group(1)))
+            if announcements:
+                stamp, version = max(announcements, key=lambda item: item[0])
+                return web.json_response(
+                    {"patch": version, "timestamp": stamp, "source": "Steam"},
+                    headers={**_replay_cors_headers(), "Access-Control-Allow-Methods": "GET, OPTIONS"},
+                )
+
+            # Fallback to Valve's patch feed; prefer patch_name because it can carry a letter suffix.
+            valve_url = "https://www.dota2.com/datafeed/patchnoteslist?language=english"
+            async with session.get(valve_url, headers={"User-Agent": "DotaStat/1.0"}) as response:
                 if response.status != 200:
                     raise RuntimeError(f"Valve HTTP {response.status}")
                 payload = await response.json(content_type=None)
@@ -799,7 +820,7 @@ async def handle_dota_patch(request: web.Request) -> web.Response:
         for patch in patches if isinstance(patches, list) else []:
             if not isinstance(patch, dict):
                 continue
-            version = str(patch.get("patch_number") or patch.get("patch_name") or "").strip()
+            version = str(patch.get("patch_name") or patch.get("patch_number") or "").strip()
             if re.fullmatch(r"\d+\.\d+[a-z]?", version, re.IGNORECASE):
                 try:
                     stamp = int(patch.get("patch_timestamp") or 0)
@@ -807,14 +828,14 @@ async def handle_dota_patch(request: web.Request) -> web.Response:
                     stamp = 0
                 valid.append((stamp, version))
         if not valid:
-            raise RuntimeError("Valve returned no valid patch versions")
-        stamp, version = max(valid, key=lambda item: (item[0], tuple(int(x) if x.isdigit() else x for x in re.split(r"(\d+)", item[1]))))
+            raise RuntimeError("No valid gameplay patch versions found in official feeds")
+        stamp, version = max(valid, key=lambda item: item[0])
         return web.json_response(
             {"patch": version, "timestamp": stamp, "source": "Valve"},
             headers={**_replay_cors_headers(), "Access-Control-Allow-Methods": "GET, OPTIONS"},
         )
     except Exception as exc:
-        logging.exception("Could not fetch current Dota patch from Valve")
+        logging.exception("Could not fetch current Dota patch from official feeds")
         return web.json_response(
             {"error": "patch_source_unavailable", "message": str(exc)[:200]},
             status=502,
