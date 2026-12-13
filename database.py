@@ -290,6 +290,16 @@ async def list_linked_steam_users(limit: int = 50) -> List[Dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+async def get_user_match_report_status(telegram_id: int, match_id: int) -> Optional[str]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        value = await conn.fetchval(
+            "SELECT status FROM user_match_reports WHERE telegram_id=$1 AND match_id=$2",
+            int(telegram_id), int(match_id),
+        )
+    return str(value) if value is not None else None
+
+
 async def claim_user_match_report(telegram_id: int, steam_account_id: int, match_id: int) -> bool:
     pool = _need_pool()
     async with pool.acquire() as conn:
