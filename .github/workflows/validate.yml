@@ -13,7 +13,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile Python source
-        run: python -m py_compile bot.py
+        run: python -m py_compile bot.py match_analyzer.py
       - name: Validate requirements
         run: |
           python - <<'PY'
