@@ -1,6 +1,5 @@
 aiogram
 aiohttp
 pillow
-gem-dota==0.14.0
+gem-dota==0.18.2
 asyncpg>=0.29,<1.0
-asyncpg
