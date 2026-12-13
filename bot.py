@@ -34,6 +34,8 @@ from aiogram.types import (
 # ================= НАСТРОЙКИ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://1racoon196" + ".github" + ".io/DotaStat")
+# Versioned launch URL bypasses Telegram WebView cache after frontend releases.
+WEBAPP_LAUNCH_URL = WEBAPP_URL + ("&" if "?" in WEBAPP_URL else "?") + "v=20261213-1"
 OPENDOTA_API = "https://api." + "opendota" + ".com/api"
 PORT = int(os.getenv("PORT", "8080"))
 AUTH_BASE_URL = os.getenv("AUTH_BASE_URL", "https://dotastat-bot.onrender.com").rstrip("/")
@@ -112,7 +114,7 @@ def analyze_match_mistakes(match: Dict[str, Any], hero_name: str) -> List[str]:
 # ================= КЛАВИАТУРЫ =================
 def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     # Главное меню намеренно упрощено до трёх основных действий.
-    app_link = WEBAPP_URL
+    app_link = WEBAPP_LAUNCH_URL
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📱 Открыть DotaStat Mini App", web_app=WebAppInfo(url=app_link))],
         [InlineKeyboardButton(text="❓ Частые вопросы", callback_data="faq_home")],
