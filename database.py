@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS user_profiles (
 ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS steam_account_id BIGINT;
 ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS auto_match_scanned_at TIMESTAMPTZ;
+ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS auto_match_last_match_id BIGINT;
 
 CREATE TABLE IF NOT EXISTS support_tickets (
     id           BIGSERIAL PRIMARY KEY,
@@ -140,7 +141,13 @@ async def save_steam_account(telegram_id: int, account_id: int) -> None:
                 "INSERT INTO users (telegram_id) VALUES ($1) ON CONFLICT (telegram_id) DO NOTHING", telegram_id)
             await conn.execute(
                 """INSERT INTO user_profiles (telegram_id, steam_account_id) VALUES ($1, $2)
-                   ON CONFLICT (telegram_id) DO UPDATE SET steam_account_id = EXCLUDED.steam_account_id, updated_at = NOW()""",
+                   ON CONFLICT (telegram_id) DO UPDATE SET
+                       auto_match_last_match_id = CASE
+                           WHEN user_profiles.steam_account_id IS DISTINCT FROM EXCLUDED.steam_account_id THEN NULL
+                           ELSE user_profiles.auto_match_last_match_id
+                       END,
+                       steam_account_id = EXCLUDED.steam_account_id,
+                       updated_at = NOW()""",
                 telegram_id, account_id)
 
 
@@ -329,6 +336,40 @@ async def mark_steam_user_scanned(telegram_id: int) -> None:
         await conn.execute(
             "UPDATE user_profiles SET auto_match_scanned_at=NOW() WHERE telegram_id=$1",
             int(telegram_id),
+        )
+
+
+async def get_auto_match_last_match_id(telegram_id: int) -> Optional[int]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        value = await conn.fetchval(
+            "SELECT auto_match_last_match_id FROM user_profiles WHERE telegram_id=$1",
+            int(telegram_id),
+        )
+    return int(value) if value is not None else None
+
+
+async def set_auto_match_baseline(telegram_id: int, match_id: int) -> bool:
+    """Set the first-seen match as baseline; don't backfill old games on initial rollout."""
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        value = await conn.fetchval(
+            """UPDATE user_profiles SET auto_match_last_match_id=$2
+               WHERE telegram_id=$1 AND auto_match_last_match_id IS NULL
+               RETURNING auto_match_last_match_id""",
+            int(telegram_id), int(match_id),
+        )
+    return value is not None
+
+
+async def advance_auto_match_last_match_id(telegram_id: int, match_id: int) -> None:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE user_profiles
+               SET auto_match_last_match_id=GREATEST(COALESCE(auto_match_last_match_id, 0), $2)
+               WHERE telegram_id=$1""",
+            int(telegram_id), int(match_id),
         )
 
 
