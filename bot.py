@@ -607,6 +607,15 @@ def _decompress_uploaded_replay(source: Path, destination: Path) -> None:
             output.write(chunk)
 
 
+async def _persist_replay_analysis(match_id: int, data: Dict[str, Any]) -> None:
+    """Best-effort durable storage; the in-memory result remains available if DB is offline."""
+    try:
+        await dbm.save_match_analysis(match_id, None, data)
+        logging.info("Persisted replay analysis for match %s", match_id)
+    except Exception:
+        logging.exception("Could not persist replay analysis for match %s", match_id)
+
+
 async def _run_uploaded_replay(match_id: int, demo_path: Path, work_dir: Path) -> None:
     async with REPLAY_SEMAPHORE:
         REPLAY_JOBS[match_id] = {"status": "processing", "message": "Разбираем загруженный реплей Dota 2"}
@@ -615,6 +624,7 @@ async def _run_uploaded_replay(match_id: int, demo_path: Path, work_dir: Path) -
             data["match_id"] = match_id
             data["replay_source"] = "uploaded"
             REPLAY_RESULTS[match_id] = data
+            await _persist_replay_analysis(match_id, data)
             REPLAY_JOBS[match_id] = {
                 "status": "ready",
                 "message": "Реплей разобран",
@@ -697,6 +707,7 @@ async def _run_replay_parse(match_id: int) -> None:
         try:
             data = await asyncio.to_thread(_download_and_parse_replay, match_id)
             REPLAY_RESULTS[match_id] = data
+            await _persist_replay_analysis(match_id, data)
             REPLAY_JOBS[match_id] = {"status": "ready", "message": "Реплей разобран", "tables": list(data.get("tables", {}).keys()), "sampling": data.get("sampling", {})}
             while len(REPLAY_RESULTS) > MAX_REPLAY_CACHE:
                 oldest = next(iter(REPLAY_RESULTS))
@@ -745,7 +756,18 @@ async def handle_replay_result(request: web.Request) -> web.Response:
         return web.json_response({"error": "invalid_match_id"}, status=400, headers=_replay_cors_headers())
     job = REPLAY_JOBS.get(match_id)
     if not job:
-        return web.json_response({"status": "not_found", "message": "Для этого матча ещё не запускали полный разбор."}, status=404, headers=_replay_cors_headers())
+        # Render may restart between parse and the next browser poll. Recover from PostgreSQL.
+        try:
+            saved = await dbm.get_match_analysis(match_id)
+        except Exception:
+            logging.exception("Could not load persisted replay analysis for match %s", match_id)
+            saved = None
+        if saved:
+            REPLAY_RESULTS[match_id] = saved
+            job = {"status": "ready", "message": "Разбор восстановлен из PostgreSQL"}
+            REPLAY_JOBS[match_id] = job
+        else:
+            return web.json_response({"status": "not_found", "message": "Для этого матча ещё не запускали полный разбор."}, status=404, headers=_replay_cors_headers())
     response = dict(job)
     if job.get("status") == "ready":
         response["data"] = REPLAY_RESULTS.get(match_id)
