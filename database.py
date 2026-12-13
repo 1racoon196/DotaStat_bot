@@ -49,6 +49,18 @@ CREATE TABLE IF NOT EXISTS support_tickets (
 );
 CREATE INDEX IF NOT EXISTS idx_support_user   ON support_tickets (user_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_support_status ON support_tickets (status, id DESC);
+
+CREATE TABLE IF NOT EXISTS match_analyses (
+    match_id BIGINT PRIMARY KEY,
+    steam_account_id BIGINT NOT NULL,
+    telegram_id BIGINT,
+    status TEXT NOT NULL DEFAULT 'ready',
+    source TEXT NOT NULL DEFAULT 'opendota_replay',
+    payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_match_analyses_account ON match_analyses (steam_account_id, created_at DESC);
 """
 
 _TICKET_COLS = (
@@ -185,3 +197,46 @@ async def open_tickets(limit: int = 20) -> List[Dict[str, Any]]:
         rows = await conn.fetch(
             f"SELECT {_TICKET_COLS} FROM support_tickets WHERE status IN ('open','reviewing') ORDER BY id DESC LIMIT $1", limit)
     return [dict(r) for r in rows]
+
+
+# ───────────────────────── результаты разбора матчей ─────────────────────────
+
+async def save_match_analysis(match_id: int, steam_account_id: int, payload: Dict[str, Any],
+                              telegram_id: Optional[int] = None) -> None:
+    """Persist replay analysis so it survives Render restarts."""
+    import json
+    pool = _need_pool()
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO match_analyses (match_id, steam_account_id, telegram_id, status, payload)
+            VALUES ($1, $2, $3, 'ready', $4::jsonb)
+            ON CONFLICT (match_id) DO UPDATE SET
+                steam_account_id = EXCLUDED.steam_account_id,
+                telegram_id = COALESCE(EXCLUDED.telegram_id, match_analyses.telegram_id),
+                status = 'ready',
+                payload = EXCLUDED.payload,
+                updated_at = NOW()
+            """,
+            int(match_id), int(steam_account_id), telegram_id, encoded,
+        )
+
+
+async def get_match_analysis(match_id: int, steam_account_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        if steam_account_id is None:
+            row = await conn.fetchrow(
+                "SELECT payload FROM match_analyses WHERE match_id=$1", int(match_id))
+        else:
+            row = await conn.fetchrow(
+                "SELECT payload FROM match_analyses WHERE match_id=$1 AND steam_account_id=$2",
+                int(match_id), int(steam_account_id))
+    if not row:
+        return None
+    value = row["payload"]
+    if isinstance(value, str):
+        import json
+        return json.loads(value)
+    return dict(value) if not isinstance(value, dict) else value
