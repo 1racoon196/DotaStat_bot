@@ -1708,8 +1708,38 @@ async def _send_automatic_match_report(bot: Bot, telegram_id: int, match_id: int
                 lines.append("👉 " + recommendation)
     else:
         lines.append("\nПо доступным данным пока недостаточно подтверждённых сигналов для персональных советов.")
-    lines.append("\n<i>Выводы основаны на обработанном реплее. Это автоматический отчёт бота; история отчётов в Mini App пока не подключена.</i>")
+    lines.append("\n<i>Выводы основаны на обработанном реплее. История отчётов доступна в Mini App → «Мои игры» → «История разборов».</i>")
     await bot.send_message(telegram_id, "\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
+
+
+def _compact_coach_history_player(player: Dict[str, Any]) -> Dict[str, Any]:
+    """Persist only the fields used by the Mini App history; keep JSON small and finite."""
+    source_stats = player.get("stats") if isinstance(player.get("stats"), dict) else {}
+    stats = {}
+    for key in ("kills", "deaths", "assists", "gpm", "xpm", "last_hits", "net_worth"):
+        value = source_stats.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if isinstance(value, float) and (value != value or abs(value) == float("inf")):
+                value = None
+        elif value is not None:
+            value = str(value)[:40]
+        stats[key] = value
+    insights = []
+    for item in (player.get("insights") or [])[:4]:
+        if not isinstance(item, dict):
+            continue
+        insights.append({
+            "type": str(item.get("type") or "")[:40],
+            "severity": str(item.get("severity") or "")[:20],
+            "title": str(item.get("title") or "")[:180],
+            "explanation": str(item.get("explanation") or "")[:700],
+            "recommendation": str(item.get("recommendation") or "")[:700],
+        })
+    return {
+        "hero": str(player.get("hero") or "Неизвестный герой")[:100],
+        "stats": stats,
+        "insights": insights,
+    }
 
 
 async def _automatic_match_watcher(bot: Bot) -> None:
@@ -1790,7 +1820,7 @@ async def _automatic_match_watcher(bot: Bot) -> None:
                                 break
 
                             await _send_automatic_match_report(bot, telegram_id, match_id, player)
-                            await dbm.finish_user_match_report(telegram_id, match_id, "sent", report_payload=player)
+                            await dbm.finish_user_match_report(telegram_id, match_id, "sent", report_payload=_compact_coach_history_player(player))
                         except Exception as exc:
                             logging.exception("Automatic match analysis failed for %s", match_id)
                             await dbm.finish_user_match_report(telegram_id, match_id, "retry", str(exc))
