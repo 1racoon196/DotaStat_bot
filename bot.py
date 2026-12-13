@@ -50,6 +50,9 @@ router = Router()
 USER_ACCOUNTS: Dict[int, int] = {}
 HEROES_CACHE: Dict[int, Dict[str, Any]] = {}
 
+# Playback responses are large; serialize this endpoint on the 512 MB Render instance.
+STRATZ_PLAYBACK_SEMAPHORE = asyncio.Semaphore(1)
+
 
 async def _get_bound_account(user_id: int) -> Optional[int]:
     """Сначала память, затем БД — привязка переживает перезапуск бота."""
@@ -745,6 +748,18 @@ async def _run_replay_parse(match_id: int) -> None:
 
 
 async def handle_stratz_playback(request: web.Request) -> web.Response:
+    """Limit concurrent STRATZ playback processing to protect the small Render instance."""
+    if STRATZ_PLAYBACK_SEMAPHORE.locked():
+        return web.json_response(
+            {"status": "busy", "message": "Сейчас обрабатывается другой Playback. Повтори запрос через несколько секунд."},
+            status=429,
+            headers=_replay_cors_headers(),
+        )
+    async with STRATZ_PLAYBACK_SEMAPHORE:
+        return await _handle_stratz_playback(request)
+
+
+async def _handle_stratz_playback(request: web.Request) -> web.Response:
     """Return STRATZ parsed playback as normalized position/event rows for the web viewer."""
     if request.headers.get("Origin", "") != _webapp_origin():
         return web.json_response({"error": "origin_not_allowed"}, status=403, headers=_replay_cors_headers())
@@ -768,6 +783,7 @@ async def handle_stratz_playback(request: web.Request) -> web.Response:
         id
         parsedDateTime
         statsDateTime
+        durationSeconds
         gameVersionId
         players(steamAccountId: $steamAccountId) {
           matchId
