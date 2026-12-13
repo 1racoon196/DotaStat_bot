@@ -71,10 +71,12 @@ CREATE TABLE IF NOT EXISTS user_match_reports (
     status TEXT NOT NULL DEFAULT 'processing'
         CHECK (status IN ('processing','sent','retry','skipped')),
     error TEXT,
+    report_payload JSONB,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (telegram_id, match_id)
 );
+ALTER TABLE user_match_reports ADD COLUMN IF NOT EXISTS report_payload JSONB;
 CREATE INDEX IF NOT EXISTS idx_user_match_reports_history
     ON user_match_reports (telegram_id, created_at DESC);
 """
@@ -304,16 +306,18 @@ async def claim_user_match_report(telegram_id: int, steam_account_id: int, match
     return row is not None
 
 
-async def finish_user_match_report(telegram_id: int, match_id: int, status: str, error: Optional[str] = None) -> None:
+async def finish_user_match_report(telegram_id: int, match_id: int, status: str, error: Optional[str] = None, report_payload: Optional[Dict[str, Any]] = None) -> None:
     if status not in {"sent", "retry", "skipped"}:
         raise ValueError("Invalid automatic match report status")
     pool = _need_pool()
     async with pool.acquire() as conn:
         await conn.execute(
             """UPDATE user_match_reports
-               SET status=$3, error=$4, updated_at=NOW()
+               SET status=$3, error=$4,
+                   report_payload=COALESCE($5::jsonb, report_payload), updated_at=NOW()
                WHERE telegram_id=$1 AND match_id=$2""",
             int(telegram_id), int(match_id), status, (error or "")[:500] or None,
+            json.dumps(report_payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) if report_payload is not None else None,
         )
 
 
@@ -325,3 +329,25 @@ async def mark_steam_user_scanned(telegram_id: int) -> None:
             "UPDATE user_profiles SET auto_match_scanned_at=NOW() WHERE telegram_id=$1",
             int(telegram_id),
         )
+
+
+async def get_user_match_reports(telegram_id: int, limit: int = 30) -> List[Dict[str, Any]]:
+    """Return only personalized reports claimed for this Telegram account."""
+    pool = _need_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT match_id, status, report_payload,
+                      to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
+               FROM user_match_reports
+               WHERE telegram_id=$1 AND status='sent' AND report_payload IS NOT NULL
+               ORDER BY created_at DESC LIMIT $2""",
+            int(telegram_id), max(1, min(int(limit), 50)),
+        )
+    result = []
+    for row in rows:
+        payload = row["report_payload"]
+        if isinstance(payload, str):
+            import json
+            payload = json.loads(payload)
+        result.append({"match_id": int(row["match_id"]), "created_at": row["created_at"], "player": payload})
+    return result
