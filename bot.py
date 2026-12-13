@@ -835,7 +835,12 @@ async def handle_stratz_playback(request: web.Request) -> web.Response:
     if not match:
         return web.json_response({"status": "unavailable", "message": "STRATZ пока не располагает данными этого матча."}, status=404, headers=_replay_cors_headers())
 
+    # Keep the normalized response bounded even when STRATZ returns dense playback.
+    max_positions_per_player = 6000
+    max_events = 12000
     positions, events, players = [], [], []
+    positions_sampled = False
+    events_truncated = False
     for player in match.get("players") or []:
         slot = player.get("playerSlot")
         hero_id = player.get("heroId")
@@ -843,22 +848,42 @@ async def handle_stratz_playback(request: web.Request) -> web.Response:
         player_info = {"player_slot": slot, "hero_id": hero_id, "steam_account_id": player.get("steamAccountId"),
                        "position": player.get("position")}
         players.append(player_info)
-        for point in playback.get("playerUpdatePositionEvents") or []:
+
+        points = playback.get("playerUpdatePositionEvents") or []
+        step = max(1, (len(points) + max_positions_per_player - 1) // max_positions_per_player)
+        if step > 1:
+            positions_sampled = True
+        for point_index, point in enumerate(points):
+            if point_index % step != 0 and point_index != len(points) - 1:
+                continue
             if point.get("time") is None or point.get("x") is None or point.get("y") is None:
                 continue
             positions.append({"time": float(point["time"]), "x": float(point["x"]), "y": float(point["y"]),
                               "player_slot": slot, "hero_id": hero_id})
+
         for kind in ("killEvents", "deathEvents", "purchaseEvents", "abilityUsedEvents", "abilityLearnEvents"):
             for event in playback.get(kind) or []:
+                if len(events) >= max_events:
+                    events_truncated = True
+                    break
                 item = dict(event)
                 item["event_type"] = kind
                 item["player_slot"] = slot
                 item["hero_id"] = hero_id
                 events.append(item)
-    for ward in ((match.get("playbackData") or {}).get("wardEvents") or []):
-        item = dict(ward)
-        item["event_type"] = "wardEvents"
-        events.append(item)
+            if events_truncated:
+                break
+        if events_truncated:
+            break
+
+    if not events_truncated:
+        for ward in ((match.get("playbackData") or {}).get("wardEvents") or []):
+            if len(events) >= max_events:
+                events_truncated = True
+                break
+            item = dict(ward)
+            item["event_type"] = "wardEvents"
+            events.append(item)
 
     if not positions:
         return web.json_response({"status": "unavailable", "message": "STRATZ вернул матч, но не вернул координаты игроков."}, status=404, headers=_replay_cors_headers())
@@ -872,6 +897,8 @@ async def handle_stratz_playback(request: web.Request) -> web.Response:
         "players": players,
         "tables": {"positions": positions},
         "events": events,
+        "positions_sampled": positions_sampled,
+        "events_truncated": events_truncated,
         "parsed_at": match.get("parsedDateTime"),
     }, headers=_replay_cors_headers())
 
