@@ -151,7 +151,7 @@ def build_coach_report(frames: Dict[str, Any], match_id: int) -> Dict[str, Any]:
                 "recommendation": "Используй сегменты маршрута, чтобы увидеть повторяющиеся перемещения между линиями и лагерями."
             })
         players.append({
-            "player_id": _clean(pid), "team": _clean(team), "hero": _clean(hero),
+            "player_id": _clean(pid), "hero_id": _clean(_value(summary, "hero_id")), "team": _clean(team), "hero": _clean(hero),
             "stats": {"kills": int(kills), "deaths": int(deaths), "assists": int(assists),
                       "gpm": gpm, "xpm": xpm, "last_hits": lh, "net_worth": nw,
                       "hero_damage": damage, "hero_healing": healing},
