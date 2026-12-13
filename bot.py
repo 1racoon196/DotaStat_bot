@@ -873,8 +873,6 @@ async def handle_stratz_playback(request: web.Request) -> web.Response:
                 events.append(item)
             if events_truncated:
                 break
-        if events_truncated:
-            break
 
     if not events_truncated:
         for ward in ((match.get("playbackData") or {}).get("wardEvents") or []):
