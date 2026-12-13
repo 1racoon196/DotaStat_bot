@@ -7,9 +7,7 @@ import tempfile
 from pathlib import Path
 import os
 import re
-import sqlite3
 import html
-from contextlib import contextmanager
 from collections import defaultdict, deque
 import secrets
 import time
@@ -17,7 +15,8 @@ from urllib.parse import urlencode, urlsplit
 from typing import Any, Dict, List, Optional
 
 import aiohttp
-from database import init_database, close_database, get_pool
+import database as dbm
+from database import init_database, close_database, get_pool, DatabaseUnavailable
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
@@ -41,10 +40,6 @@ OPENDOTA_API = "https://api." + "opendota" + ".com/api"
 PORT = int(os.getenv("PORT", "8080"))
 AUTH_BASE_URL = os.getenv("AUTH_BASE_URL", "https://dotastat-bot.onrender.com").rstrip("/")
 ADMIN_IDS = {883461578} | {int(value) for value in os.getenv("ADMIN_IDS", "").replace(";", ",").split(",") if value.strip().isdigit()}
-# Render's persistent disk is usually mounted at /var/data. Set SUPPORT_DB_PATH
-# explicitly if the disk uses another mount path.
-_DEFAULT_SUPPORT_DB = "/var/data/support_tickets.sqlite3" if os.path.isdir("/var/data") else "support_tickets.sqlite3"
-SUPPORT_DB_PATH = os.getenv("SUPPORT_DB_PATH", _DEFAULT_SUPPORT_DB)
 STEAM_OPENID_URL = "https://steamcommunity.com/openid/login"
 STEAM_PENDING: Dict[str, float] = {}
 STEAM_CODES: Dict[str, Dict[str, Any]] = {}
@@ -54,6 +49,21 @@ router = Router()
 
 USER_ACCOUNTS: Dict[int, int] = {}
 HEROES_CACHE: Dict[int, Dict[str, Any]] = {}
+
+
+async def _get_bound_account(user_id: int) -> Optional[int]:
+    """Сначала память, затем БД — привязка переживает перезапуск бота."""
+    acc_id = USER_ACCOUNTS.get(user_id)
+    if acc_id:
+        return acc_id
+    try:
+        acc_id = await dbm.get_steam_account(user_id)
+    except Exception:
+        logging.exception("Could not load Dota account binding")
+        return None
+    if acc_id:
+        USER_ACCOUNTS[user_id] = int(acc_id)
+    return acc_id
 
 
 class UserStates(StatesGroup):
@@ -139,49 +149,6 @@ async def cmd_start(message: Message):
 
 
 # ================= ЦЕНТР ПОДДЕРЖКИ =================
-@contextmanager
-def support_db():
-    db_dir = os.path.dirname(os.path.abspath(SUPPORT_DB_PATH))
-    os.makedirs(db_dir, exist_ok=True)
-    connection = sqlite3.connect(SUPPORT_DB_PATH, timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout=30000")
-    try:
-        with connection:
-            yield connection
-    finally:
-        connection.close()
-
-
-def init_support_db():
-    if SUPPORT_DB_PATH == "support_tickets.sqlite3":
-        logging.warning(
-            "SUPPORT_DB_PATH uses the local filesystem. On Render, support tickets may be lost "
-            "after redeploy/restart unless a Persistent Disk is mounted at /var/data or "
-            "SUPPORT_DB_PATH points to a persistent volume."
-        )
-    else:
-        logging.info("Support tickets database path: %s", SUPPORT_DB_PATH)
-    with support_db() as db:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS support_tickets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                username TEXT,
-                display_name TEXT,
-                question TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                answered_at TEXT,
-                answer TEXT
-            )
-        """)
-        columns = {row["name"] for row in db.execute("PRAGMA table_info(support_tickets)").fetchall()}
-        if "reviewed_at" not in columns:
-            db.execute("ALTER TABLE support_tickets ADD COLUMN reviewed_at TEXT")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_support_user ON support_tickets(user_id, status)")
-
-
 def faq_home_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📱 Что такое DotaStat?", callback_data="faq_about")],
@@ -303,12 +270,12 @@ async def process_support_question(message: Message, state: FSMContext, bot: Bot
         await message.answer("Сообщение слишком длинное. Сократи вопрос до 3500 символов.")
         return
     user = message.from_user
-    with support_db() as db:
-        cur = db.execute(
-            "INSERT INTO support_tickets(user_id, username, display_name, question) VALUES(?,?,?,?)",
-            (user.id, user.username or "", user.full_name or "", question)
-        )
-        ticket_id = cur.lastrowid
+    try:
+        ticket_id = await dbm.create_ticket(user.id, user.username or "", user.full_name or "", question)
+    except DatabaseUnavailable:
+        await state.clear()
+        await message.answer("⚠️ Сейчас не получается сохранить обращение (база данных недоступна). Попробуй чуть позже.")
+        return
     await state.clear()
     await message.answer(f"✅ Обращение #{ticket_id} принято.\n\n<b>Перенаправляю специалисту.</b> Ответ придёт сюда в этот чат.", parse_mode="HTML")
     if not ADMIN_IDS:
@@ -346,8 +313,11 @@ async def cb_support_answer(callback: CallbackQuery, state: FSMContext):
     except (ValueError, IndexError):
         await callback.answer("Некорректный номер обращения.", show_alert=True)
         return
-    with support_db() as db:
-        ticket = db.execute("SELECT id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+    try:
+        ticket = await dbm.get_ticket(ticket_id)
+    except DatabaseUnavailable:
+        await callback.answer("База данных недоступна, попробуй позже.", show_alert=True)
+        return
     if not ticket or ticket["status"] not in ("open", "reviewing"):
         await callback.answer("Обращение уже закрыто или не найдено.", show_alert=True)
         return
@@ -368,13 +338,16 @@ async def process_support_answer(message: Message, state: FSMContext, bot: Bot):
         return
     data = await state.get_data()
     ticket_id = int(data.get("support_ticket_id", 0))
-    with support_db() as db:
-        ticket = db.execute("SELECT user_id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+    try:
+        ticket = await dbm.get_ticket(ticket_id)
         if not ticket or ticket["status"] not in ("open", "reviewing"):
             await state.clear()
             await message.answer("Обращение уже закрыто или не найдено.")
             return
-        db.execute("UPDATE support_tickets SET status='answered', answer=?, answered_at=CURRENT_TIMESTAMP WHERE id=?", (answer, ticket_id))
+        await dbm.answer_ticket(ticket_id, answer)
+    except DatabaseUnavailable:
+        await message.answer("База данных недоступна, ответ не сохранён. Попробуй позже.")
+        return
     try:
         await bot.send_message(
             ticket["user_id"],
@@ -390,8 +363,11 @@ async def process_support_answer(message: Message, state: FSMContext, bot: Bot):
 async def cmd_support_open(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
-    with support_db() as db:
-        rows = db.execute("SELECT id, user_id, display_name, question, created_at FROM support_tickets WHERE status IN ('open','reviewing') ORDER BY id DESC LIMIT 20").fetchall()
+    try:
+        rows = await dbm.open_tickets(20)
+    except DatabaseUnavailable:
+        await message.answer("База данных недоступна.")
+        return
     if not rows:
         await message.answer("Открытых обращений нет.")
         return
@@ -424,6 +400,10 @@ async def process_account_id(message: Message, state: FSMContext):
         return
     acc_id = int(text)
     USER_ACCOUNTS[message.from_user.id] = acc_id
+    try:
+        await dbm.save_steam_account(message.from_user.id, acc_id)
+    except Exception:
+        logging.exception("Could not persist Dota account binding")
     await state.clear()
     await message.answer(
         f"✅ Профиль <code>{acc_id}</code> привязан! Открывай Mini App:",
@@ -434,7 +414,7 @@ async def process_account_id(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "my_matches")
 async def cb_my_matches(callback: CallbackQuery):
-    acc_id = USER_ACCOUNTS.get(callback.from_user.id)
+    acc_id = await _get_bound_account(callback.from_user.id)
     if not acc_id:
         await callback.answer("Сначала привяжи аккаунт или зайди в Mini App!", show_alert=True)
         return
@@ -477,7 +457,7 @@ async def cb_match_detail(callback: CallbackQuery):
     except (TypeError, ValueError, IndexError):
         await callback.answer("Не удалось распознать матч. Открой список матчей заново.", show_alert=True)
         return
-    acc_id = USER_ACCOUNTS.get(callback.from_user.id)
+    acc_id = await _get_bound_account(callback.from_user.id)
     if not acc_id:
         await callback.answer("Привязка аккаунта потерялась после перезапуска. Привяжи ID заново.", show_alert=True)
         return
@@ -1023,6 +1003,12 @@ def _support_auth(request: web.Request, admin: bool = False):
     return user, None
 
 
+def _db_down() -> web.Response:
+    return web.json_response(
+        {"error": "database_unavailable", "message": "База данных временно недоступна. Попробуй позже."},
+        status=503, headers=_replay_cors_headers())
+
+
 async def handle_support_create(request: web.Request) -> web.Response:
     user, error = _support_auth(request)
     if error:
@@ -1039,12 +1025,11 @@ async def handle_support_create(request: web.Request) -> web.Response:
         return web.json_response({"error": "invalid_question", "message": "Напиши вопрос до 3500 символов."}, status=400, headers=_replay_cors_headers())
     SUPPORT_SUBMIT_LIMIT[user["id"]] = now
     display_name = " ".join(x for x in [user.get("first_name", ""), user.get("last_name", "")] if x).strip()
-    with support_db() as db:
-        cur = db.execute(
-            "INSERT INTO support_tickets(user_id, username, display_name, question) VALUES(?,?,?,?)",
-            (user["id"], user.get("username", ""), display_name, question)
-        )
-        ticket_id = cur.lastrowid
+    try:
+        ticket_id = await dbm.create_ticket(user["id"], user.get("username", ""), display_name, question)
+    except DatabaseUnavailable:
+        SUPPORT_SUBMIT_LIMIT.pop(user["id"], None)
+        return _db_down()
     bot = request.app["bot"]
     admin_text = (
         f"🆕 <b>Новое обращение #{ticket_id}</b>\n"
@@ -1068,13 +1053,11 @@ async def handle_support_my_tickets(request: web.Request) -> web.Response:
     user, error = _support_auth(request)
     if error:
         return error
-    with support_db() as db:
-        rows = db.execute(
-            "SELECT id, question, status, created_at, reviewed_at, answered_at, answer "
-            "FROM support_tickets WHERE user_id=? ORDER BY id DESC LIMIT 50",
-            (user["id"],)
-        ).fetchall()
-    return web.json_response({"tickets": [dict(row) for row in rows]}, headers=_replay_cors_headers())
+    try:
+        tickets = await dbm.user_tickets(user["id"], 50)
+    except DatabaseUnavailable:
+        return _db_down()
+    return web.json_response({"tickets": tickets}, headers=_replay_cors_headers())
 
 
 async def handle_support_admin_review(request: web.Request) -> web.Response:
@@ -1085,16 +1068,13 @@ async def handle_support_admin_review(request: web.Request) -> web.Response:
         ticket_id = int(request.match_info.get("ticket_id", ""))
     except ValueError:
         return web.json_response({"error": "invalid_ticket"}, status=400, headers=_replay_cors_headers())
-    with support_db() as db:
-        ticket = db.execute("SELECT id, user_id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+    try:
+        ticket = await dbm.get_ticket(ticket_id)
         if not ticket:
             return web.json_response({"error": "not_found"}, status=404, headers=_replay_cors_headers())
-        changed = ticket["status"] == "open"
-        if changed:
-            db.execute(
-                "UPDATE support_tickets SET status='reviewing', reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
-                (ticket_id,)
-            )
+        changed = await dbm.mark_reviewing(ticket_id)
+    except DatabaseUnavailable:
+        return _db_down()
     if changed:
         try:
             await request.app["bot"].send_message(
@@ -1109,18 +1089,11 @@ async def handle_support_admin(request: web.Request) -> web.Response:
     _, error = _support_auth(request, admin=True)
     if error:
         return error
-    with support_db() as db:
-        counts = {
-            "open": db.execute("SELECT COUNT(*) FROM support_tickets WHERE status IN ('open','reviewing')").fetchone()[0],
-            "answered": db.execute("SELECT COUNT(*) FROM support_tickets WHERE status='answered'").fetchone()[0],
-            "total": db.execute("SELECT COUNT(*) FROM support_tickets").fetchone()[0],
-        }
-        rows = db.execute(
-            "SELECT id, user_id, username, display_name, question, status, created_at, answered_at, answer "
-            "FROM support_tickets ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, id DESC LIMIT 200"
-        ).fetchall()
-    tickets = [dict(row) for row in rows]
-    return web.json_response({"counts": counts, "tickets": tickets}, headers=_replay_cors_headers())
+    try:
+        overview = await dbm.admin_overview(200)
+    except DatabaseUnavailable:
+        return _db_down()
+    return web.json_response(overview, headers=_replay_cors_headers())
 
 
 async def handle_support_admin_reply(request: web.Request) -> web.Response:
@@ -1135,14 +1108,13 @@ async def handle_support_admin_reply(request: web.Request) -> web.Response:
         return web.json_response({"error": "invalid_request"}, status=400, headers=_replay_cors_headers())
     if ticket_id <= 0 or not answer or len(answer) > 3500:
         return web.json_response({"error": "invalid_answer"}, status=400, headers=_replay_cors_headers())
-    with support_db() as db:
-        ticket = db.execute("SELECT user_id, status FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+    try:
+        ticket = await dbm.get_ticket(ticket_id)
         if not ticket:
             return web.json_response({"error": "not_found"}, status=404, headers=_replay_cors_headers())
-        db.execute(
-            "UPDATE support_tickets SET status='answered', answer=?, answered_at=CURRENT_TIMESTAMP WHERE id=?",
-            (answer, ticket_id)
-        )
+        await dbm.answer_ticket(ticket_id, answer)
+    except DatabaseUnavailable:
+        return _db_down()
     try:
         await request.app["bot"].send_message(
             ticket["user_id"],
@@ -1410,6 +1382,8 @@ async def handle_account_me(request: web.Request) -> web.Response:
             "INSERT INTO user_profiles (telegram_id) VALUES ($1) ON CONFLICT (telegram_id) DO NOTHING",
             int(user["id"]),
         )
+        steam_account_id = await conn.fetchval(
+            "SELECT steam_account_id FROM user_profiles WHERE telegram_id = $1", int(user["id"]))
     return web.json_response({
         "user": {
             "telegram_id": row["telegram_id"],
@@ -1417,6 +1391,7 @@ async def handle_account_me(request: web.Request) -> web.Response:
             "first_name": row["first_name"],
             "last_name": row["last_name"],
             "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+            "steam_account_id": steam_account_id,
         }
     }, headers=_replay_cors_headers())
 
@@ -1466,7 +1441,6 @@ async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
     bot = Bot(token=BOT_TOKEN)
-    init_support_db()
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
     await start_web_server(bot)
