@@ -744,6 +744,116 @@ async def _run_replay_parse(match_id: int) -> None:
             REPLAY_JOBS[match_id] = {"status": "error", "message": str(exc)[:400]}
 
 
+async def handle_stratz_playback(request: web.Request) -> web.Response:
+    """Return STRATZ parsed playback as normalized position/event rows for the web viewer."""
+    if request.headers.get("Origin", "") != _webapp_origin():
+        return web.json_response({"error": "origin_not_allowed"}, status=403, headers=_replay_cors_headers())
+    try:
+        match_id = int(request.match_info.get("match_id", ""))
+        if match_id <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return web.json_response({"error": "invalid_match_id"}, status=400, headers=_replay_cors_headers())
+
+    token = os.getenv("STRATZ_API_TOKEN", "").strip()
+    if not token:
+        return web.json_response({
+            "status": "not_configured",
+            "message": "STRATZ API token is not configured on the server."
+        }, status=503, headers=_replay_cors_headers())
+
+    query = """
+    query MatchPlayback($matchId: Long!, $steamAccountId: Long) {
+      match(id: $matchId) {
+        id
+        parsedDateTime
+        statsDateTime
+        gameVersionId
+        players(steamAccountId: $steamAccountId) {
+          matchId
+          steamAccountId
+          playerSlot
+          heroId
+          position
+          playbackData {
+            playerUpdatePositionEvents { time x y }
+            killEvents { time target byAbility byItem positionX positionY }
+            deathEvents { time attacker target byAbility byItem positionX positionY }
+            purchaseEvents { time itemId }
+            abilityUsedEvents { time abilityId attacker target }
+            abilityLearnEvents { time abilityId levelObtained level isUltimate isTalent isMaxLevel }
+          }
+        }
+        playbackData {
+          wardEvents { indexId time positionX positionY fromPlayer wardType action playerDestroyed }
+        }
+      }
+    }
+    """
+    timeout = aiohttp.ClientTimeout(total=35, connect=8)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "https://api.stratz.com/graphql",
+                json={"query": query, "variables": {"matchId": str(match_id), "steamAccountId": None}},
+                headers={"Authorization": "Bearer " + token, "Content-Type": "application/json", "User-Agent": "DotaStat/1.0"}
+            ) as response:
+                body = await response.json(content_type=None)
+                if response.status != 200:
+                    logging.warning("STRATZ playback HTTP %s for match %s", response.status, match_id)
+                    return web.json_response({"status": "provider_error", "message": "STRATZ API returned HTTP " + str(response.status)}, status=502, headers=_replay_cors_headers())
+    except Exception:
+        logging.exception("STRATZ playback request failed for match %s", match_id)
+        return web.json_response({"status": "provider_error", "message": "STRATZ playback request failed."}, status=502, headers=_replay_cors_headers())
+
+    if body.get("errors"):
+        logging.warning("STRATZ GraphQL errors for match %s: %s", match_id, str(body["errors"])[:1200])
+        return web.json_response({"status": "provider_error", "message": "STRATZ не вернул данные Playback для этого матча."}, status=502, headers=_replay_cors_headers())
+    match = (body.get("data") or {}).get("match")
+    if not match:
+        return web.json_response({"status": "unavailable", "message": "STRATZ пока не располагает данными этого матча."}, status=404, headers=_replay_cors_headers())
+
+    positions, events, players = [], [], []
+    for player in match.get("players") or []:
+        slot = player.get("playerSlot")
+        hero_id = player.get("heroId")
+        playback = player.get("playbackData") or {}
+        player_info = {"player_slot": slot, "hero_id": hero_id, "steam_account_id": player.get("steamAccountId"),
+                       "position": player.get("position")}
+        players.append(player_info)
+        for point in playback.get("playerUpdatePositionEvents") or []:
+            if point.get("time") is None or point.get("x") is None or point.get("y") is None:
+                continue
+            positions.append({"time": float(point["time"]), "x": float(point["x"]), "y": float(point["y"]),
+                              "player_slot": slot, "hero_id": hero_id})
+        for kind in ("killEvents", "deathEvents", "purchaseEvents", "abilityUsedEvents", "abilityLearnEvents"):
+            for event in playback.get(kind) or []:
+                item = dict(event)
+                item["event_type"] = kind
+                item["player_slot"] = slot
+                item["hero_id"] = hero_id
+                events.append(item)
+    for ward in ((match.get("playbackData") or {}).get("wardEvents") or []):
+        item = dict(ward)
+        item["event_type"] = "wardEvents"
+        events.append(item)
+
+    if not positions:
+        return web.json_response({"status": "unavailable", "message": "STRATZ вернул матч, но не вернул координаты игроков."}, status=404, headers=_replay_cors_headers())
+    positions.sort(key=lambda row: row["time"])
+    events.sort(key=lambda row: float(row.get("time") or 0))
+    return web.json_response({
+        "status": "ready",
+        "source": "STRATZ Playback API",
+        "match_id": match_id,
+        "duration_seconds": match.get("durationSeconds"),
+        "players": players,
+        "tables": {"positions": positions},
+        "events": events,
+        "parsed_at": match.get("parsedDateTime"),
+    }, headers=_replay_cors_headers())
+
+
 async def handle_replay_parse(request: web.Request) -> web.Response:
     if request.headers.get("Origin", "") != _webapp_origin():
         return web.json_response({"error": "origin_not_allowed"}, status=403)
@@ -1471,6 +1581,7 @@ async def start_web_server(bot: Bot):
     app.router.add_route("OPTIONS", "/support/admin/{ticket_id}/reply", handle_support_options)
     app.router.add_get("/steam_login", handle_steam_login)
     app.router.add_get("/steam_callback", handle_steam_callback)
+    app.router.add_get("/stratz/{match_id}/playback", handle_stratz_playback)
     app.router.add_post("/replay/{match_id}/parse", handle_replay_parse)
     app.router.add_post("/replay/{match_id}/upload", handle_replay_upload)
     app.router.add_get("/replay/{match_id}", handle_replay_result)
