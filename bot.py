@@ -555,6 +555,7 @@ def _serialize_replay_frames(demo_path: Path) -> Dict[str, Any]:
     import gem
 
     frames = gem.parse_to_dataframe(str(demo_path), include=["analysis"])
+    from match_analyzer import build_coach_report
     payload: Dict[str, Any] = {"match_id": int(demo_path.stem), "tables": {}, "sampling": {}}
     for name, frame in frames.items():
         if not hasattr(frame, "to_json"):
@@ -577,6 +578,7 @@ def _serialize_replay_frames(demo_path: Path) -> Dict[str, Any]:
             frame = frame.iloc[::step]
             payload["sampling"][name] = {"original_rows": row_count, "returned_rows": len(frame), "every_nth_row": step}
         payload["tables"][name] = json.loads(frame.to_json(orient="records"))
+    payload["coach_report"] = build_coach_report(frames, int(demo_path.stem))
     return payload
 
 
