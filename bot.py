@@ -1692,17 +1692,18 @@ async def _send_automatic_match_report(bot: Bot, telegram_id: int, match_id: int
                 lines.append("👉 " + recommendation)
     else:
         lines.append("\nПо доступным данным пока недостаточно подтверждённых сигналов для персональных советов.")
-    lines.append("\n<i>Выводы основаны на обработанном реплее. Открой DotaStat, чтобы посмотреть подробный разбор.</i>")
+    lines.append("\n<i>Выводы основаны на обработанном реплее. Это автоматический отчёт бота; история отчётов в Mini App пока не подключена.</i>")
     await bot.send_message(telegram_id, "\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
 
 
 async def _automatic_match_watcher(bot: Bot) -> None:
-    """Sequential, low-memory watcher: at most one full replay parse per polling cycle."""
+    """Bounded watcher: inspect a few recent matches, parse at most one replay per cycle."""
     await asyncio.sleep(20)
     while True:
         try:
             users = await dbm.list_linked_steam_users(AUTO_MATCH_SCAN_LIMIT)
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                stop_cycle = False
                 for linked in users:
                     telegram_id = int(linked["telegram_id"])
                     account_id = int(linked["steam_account_id"])
@@ -1710,63 +1711,75 @@ async def _automatic_match_watcher(bot: Bot) -> None:
                     if not isinstance(matches, list) or not matches:
                         await asyncio.sleep(0.25)
                         continue
-                    latest = matches[0]
-                    try:
-                        match_id = int(latest.get("match_id") or 0)
-                        hero_id = int(latest.get("hero_id") or 0)
-                        duration = int(latest.get("duration") or 0)
-                    except (TypeError, ValueError):
-                        continue
-                    if match_id <= 0 or hero_id <= 0 or duration <= 0:
-                        continue
-                    if not await dbm.claim_user_match_report(telegram_id, account_id, match_id):
-                        await asyncio.sleep(0.2)
-                        continue
 
-                    logging.info("Automatic Dota match detected: user=%s account=%s match=%s",
-                                 telegram_id, account_id, match_id)
-                    try:
-                        await _run_replay_parse(match_id)
-                        job = REPLAY_JOBS.get(match_id) or {}
-                        if job.get("status") != "ready":
-                            await dbm.finish_user_match_report(
-                                telegram_id, match_id, "retry",
-                                str(job.get("message") or "Replay is not available yet"),
-                            )
-                            break
+                    # recentMatches is newest-first. A short bounded window prevents missing
+                    # games when someone plays more than once between polling cycles.
+                    for candidate in matches[:5]:
+                        try:
+                            match_id = int(candidate.get("match_id") or 0)
+                            hero_id = int(candidate.get("hero_id") or 0)
+                            duration = int(candidate.get("duration") or 0)
+                            player_slot = int(candidate.get("player_slot"))
+                        except (TypeError, ValueError):
+                            continue
+                        if match_id <= 0 or hero_id <= 0 or duration <= 0:
+                            continue
+                        if not await dbm.claim_user_match_report(telegram_id, account_id, match_id):
+                            continue
 
-                        data = REPLAY_RESULTS.get(match_id) or {}
-                        report = data.get("coach_report") or {}
-                        players = report.get("players") or []
-                        player = next(
-                            (p for p in players if int(p.get("account_id") or 0) == account_id),
-                            None,
-                        )
-                        if player is None:
-                            same_hero = [p for p in players if int(p.get("hero_id") or 0) == hero_id]
-                            if len(same_hero) == 1:
-                                player = same_hero[0]
-                        if player is None:
-                            await dbm.finish_user_match_report(
-                                telegram_id, match_id, "skipped",
-                                "Не удалось однозначно сопоставить игрока с данными реплея",
-                            )
-                            try:
-                                await bot.send_message(
-                                    telegram_id,
-                                    f"Матч <code>{match_id}</code> обработан, но не удалось надёжно определить твоего игрока. Персональный отчёт не отправлен.",
-                                    parse_mode="HTML",
+                        logging.info("Automatic Dota match detected: user=%s account=%s match=%s",
+                                     telegram_id, account_id, match_id)
+                        try:
+                            await _run_replay_parse(match_id)
+                            job = REPLAY_JOBS.get(match_id) or {}
+                            if job.get("status") != "ready":
+                                await dbm.finish_user_match_report(
+                                    telegram_id, match_id, "retry",
+                                    str(job.get("message") or "Replay is not available yet"),
                                 )
-                            except Exception:
-                                logging.exception("Could not send automatic match mapping notice")
-                            break
+                                stop_cycle = True
+                                break
 
-                        await _send_automatic_match_report(bot, telegram_id, match_id, player)
-                        await dbm.finish_user_match_report(telegram_id, match_id, "sent")
-                    except Exception as exc:
-                        logging.exception("Automatic match analysis failed for %s", match_id)
-                        await dbm.finish_user_match_report(telegram_id, match_id, "retry", str(exc))
-                    break
+                            data = REPLAY_RESULTS.get(match_id) or {}
+                            players = ((data.get("coach_report") or {}).get("players") or [])
+                            # Never guess from hero alone: mirror/account data may be missing,
+                            # and multiple players can share the same hero.
+                            player = next(
+                                (p for p in players if str(p.get("account_id") or "") == str(account_id)),
+                                None,
+                            )
+                            if player is None:
+                                player = next(
+                                    (p for p in players if str(p.get("player_id") or "") == str(player_slot)),
+                                    None,
+                                )
+                            if player is None:
+                                await dbm.finish_user_match_report(
+                                    telegram_id, match_id, "skipped",
+                                    "Не удалось однозначно сопоставить account_id или player_slot",
+                                )
+                                try:
+                                    await bot.send_message(
+                                        telegram_id,
+                                        f"Матч <code>{match_id}</code> разобран, но игрок не сопоставлен надёжно. Персональный отчёт не отправлен.",
+                                        parse_mode="HTML",
+                                    )
+                                except Exception:
+                                    logging.exception("Could not send automatic match mapping notice")
+                                stop_cycle = True
+                                break
+
+                            await _send_automatic_match_report(bot, telegram_id, match_id, player)
+                            await dbm.finish_user_match_report(telegram_id, match_id, "sent")
+                        except Exception as exc:
+                            logging.exception("Automatic match analysis failed for %s", match_id)
+                            await dbm.finish_user_match_report(telegram_id, match_id, "retry", str(exc))
+                        stop_cycle = True
+                        break
+
+                    if stop_cycle:
+                        break
+                    await asyncio.sleep(0.25)
         except asyncio.CancelledError:
             raise
         except Exception:
